@@ -1,0 +1,760 @@
+import os
+import re
+import json
+import math
+import tempfile
+import subprocess
+import unicodedata
+from pathlib import Path
+from typing import List, Optional
+
+import boto3
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI()
+
+API_KEY = os.environ.get("API_KEY", "")
+AWS_REGION = os.environ.get("AWS_DEFAULT_REGION", "")
+S3_BUCKET_ENV = os.environ.get("S3_BUCKET", "")
+
+MIN_VIDEO_BYTES = 50000
+MIN_AUDIO_BYTES = 10000
+MIN_OVERLAP_SECONDS = 3.0
+SEGMENT_MAX_DURATION_SECONDS = 120.0  # 2 minutes pour rester stable sur Railway
+
+# Garde-fou de fin : seuil (en secondes de contenu monté) au-delà duquel
+# une déconnexion non rattrapée met fin au montage. En dessous, on est patient
+# (on garde tout et on traverse les reconnexions). Au-dessus, une vraie coupure
+# (>= MIN_OVERLAP_SECONDS) termine proprement. Les séances qui dépassent 60 min
+# SANS déconnexion sont gardées entièrement.
+DEFAULT_GUARD_SECONDS = 3600.0
+
+MONTHS_FR = {
+    "01": "janvier", "02": "février", "03": "mars", "04": "avril",
+    "05": "mai", "06": "juin", "07": "juillet", "08": "août",
+    "09": "septembre", "10": "octobre", "11": "novembre", "12": "décembre",
+}
+
+
+# =========================
+# MODELS
+# =========================
+class FileItem(BaseModel):
+    bucket: str
+    key: str
+    finalName: str
+    participantName: Optional[str] = None
+    role: Optional[str] = None
+    typeLabel: Optional[str] = None
+    extension: Optional[str] = None
+
+
+class ProcessSessionPayload(BaseModel):
+    meetingId: str
+    room: Optional[str] = None
+    date: Optional[str] = None
+    coachName: Optional[str] = None
+    clienteName: Optional[str] = None
+    fileCount: int
+    files: List[FileItem]
+
+
+class BuildFinalVideoPayload(BaseModel):
+    meetingId: str
+    room: Optional[str] = None
+    date: Optional[str] = None
+    coachName: Optional[str] = None
+    clienteName: Optional[str] = None
+
+    # Sortie toujours horizontale 1920x1080 (cliente en base, coach en PiP haut-droite).
+    outputWidth: Optional[int] = 1920
+    outputHeight: Optional[int] = 1080
+    coachWidth: Optional[int] = 360
+    videoCrf: Optional[int] = 18
+    # Garde-fou de fin, en minutes de contenu monté (défaut 60).
+    safetyMinutes: Optional[int] = 60
+
+
+# =========================
+# UTILS
+# =========================
+def safe_filename(name: str) -> str:
+    name = name.replace("/", "-").replace("\\", "-")
+    name = re.sub(r"\s+", " ", name).strip()
+    return name
+
+
+def replace_extension(filename: str, new_ext: str) -> str:
+    p = Path(filename)
+    return f"{p.stem}{new_ext}"
+
+
+def detect_role(file_name: str) -> str:
+    return "coach" if "coach" in file_name.lower() else "cliente"
+
+
+def normalize_spaces(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def capitalize_first(value: str) -> str:
+    if not value:
+        return value
+    return value[0].upper() + value[1:]
+
+
+def strip_accents(value: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", value)
+        if unicodedata.category(c) != "Mn"
+    )
+
+
+def normalize_name_token(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    value = normalize_spaces(value.replace("-", " "))
+    value = strip_accents(value).lower().strip()
+    return value
+
+
+def first_name_token(display_name: Optional[str], role: str) -> str:
+    if not display_name:
+        return "coach" if role == "coach" else "cliente"
+
+    cleaned = normalize_spaces(display_name.replace("-", " "))
+    parts = cleaned.split()
+
+    if role == "coach":
+        blacklist = {
+            "coach", "sportif", "sportive", "privé", "prive", "privée", "de", "la", "le", "du"
+        }
+        filtered = [p for p in parts if p.lower() not in blacklist]
+        if filtered:
+            return filtered[0]
+
+    if parts:
+        return parts[0]
+
+    return display_name
+
+
+def same_client_name(a: Optional[str], b: Optional[str]) -> bool:
+    return normalize_name_token(first_name_token(a, "cliente")) == normalize_name_token(first_name_token(b, "cliente"))
+
+
+def format_date_fr(date_value: Optional[str]) -> str:
+    if not date_value:
+        return "date inconnue"
+
+    match = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", date_value)
+    if not match:
+        return date_value
+
+    year, month, day = match.groups()
+    month_fr = MONTHS_FR.get(month, month)
+    day_clean = str(int(day))
+    return f"{day_clean} {month_fr} {year}"
+
+
+def extract_first_name(display_name: Optional[str], role: str) -> str:
+    if not display_name:
+        return "Coach" if role == "coach" else "Cliente"
+
+    token = first_name_token(display_name, role)
+    return capitalize_first(token)
+
+
+def build_session_label(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str]) -> str:
+    coach_first = extract_first_name(coach_name, "coach")
+    cliente_first = extract_first_name(cliente_name, "cliente")
+    date_fr = format_date_fr(date_value)
+    return strip_accents(f"Seance test de {cliente_first} avec {coach_first} du {date_fr}")
+
+
+def build_processed_prefix(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str]) -> str:
+    folder_name = safe_filename(build_session_label(date_value, coach_name, cliente_name))
+    return f"processed/{folder_name}"
+
+
+def build_manifest_key(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str]) -> str:
+    prefix = build_processed_prefix(date_value, coach_name, cliente_name)
+    return f"{prefix}/_session_manifest.json"
+
+
+def build_final_filename(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str]) -> str:
+    label = build_session_label(date_value, coach_name, cliente_name)
+    return f"{label}.mp4"
+
+
+def build_final_key(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str]) -> str:
+    folder_name = safe_filename(build_session_label(date_value, coach_name, cliente_name))
+    final_filename = safe_filename(build_final_filename(date_value, coach_name, cliente_name))
+    return f"final/{folder_name}/{final_filename}"
+
+
+def extract_key_metadata(key: str) -> dict:
+    match = re.search(r"(\d{13})-([a-f0-9-]{36})-cam-(audio|video)-(\d{13})$", key, re.I)
+    if not match:
+        return {"sessionStartMs": None, "participantId": None, "mediaKind": None, "segmentStartMs": None}
+
+    session_start_ms, participant_id, media_kind, segment_start_ms = match.groups()
+    return {
+        "sessionStartMs": int(session_start_ms),
+        "participantId": participant_id,
+        "mediaKind": media_kind,
+        "segmentStartMs": int(segment_start_ms),
+    }
+
+
+def build_unique_processed_filename(converted_name: str, source_key: str) -> str:
+    p = Path(converted_name)
+    meta = extract_key_metadata(source_key)
+    suffix = meta["segmentStartMs"] or "segment"
+    return f"{p.stem}__{suffix}{p.suffix}"
+
+
+def build_processed_key(stored_filename: str, date_value, coach_name, cliente_name) -> str:
+    prefix = build_processed_prefix(date_value, coach_name, cliente_name)
+    return f"{prefix}/{safe_filename(stored_filename)}"
+
+
+def get_s3():
+    if not AWS_REGION:
+        raise HTTPException(status_code=500, detail="missing AWS_DEFAULT_REGION")
+    if not S3_BUCKET_ENV:
+        raise HTTPException(status_code=500, detail="missing S3_BUCKET")
+    return boto3.client("s3", region_name=AWS_REGION)
+
+
+def run_ffmpeg(command: list) -> None:
+    print(f"[FFMPEG] {' '.join(command)}", flush=True)
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"[FFMPEG][ERROR]\n{result.stderr[-5000:]}", flush=True)
+        raise RuntimeError(f"ffmpeg failed with code {result.returncode}")
+    stderr = result.stderr or ""
+    progress_lines = [l for l in stderr.splitlines() if "frame=" in l or "time=" in l or "bitrate=" in l]
+    if progress_lines:
+        print(f"[FFMPEG][DONE] {progress_lines[-1]}", flush=True)
+    else:
+        print("[FFMPEG][DONE] completed", flush=True)
+
+
+def ffprobe_duration_seconds(path: str) -> float:
+    cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+           "-of", "default=noprint_wrappers=1:nokey=1", path]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffprobe failed for {path}: {result.stderr}")
+    try:
+        return float(result.stdout.strip())
+    except Exception:
+        raise RuntimeError(f"unable to parse ffprobe duration for {path}: {result.stdout}")
+
+
+def find_active_track(tracks: list, start_ms: int, end_ms: int):
+    """Renvoie la piste qui couvre entièrement [start_ms, end_ms] (ou None)."""
+    for track in tracks:
+        if track["startMs"] <= start_ms and track["endMs"] >= end_ms:
+            return track
+    return None
+
+
+def escape_concat_path(path: Path) -> str:
+    return str(path.resolve()).replace("'", r"'\''")
+
+
+# =========================
+# NOUVELLE LOGIQUE TIMELINE
+# =========================
+def build_timeline(cliente_videos, cliente_audios, coach_videos, coach_audios, guard_seconds):
+    """
+    Construit la timeline du montage :
+      - démarre au 1er instant où coach ET cliente (vidéo) sont présents ENSEMBLE
+      - ensuite : base = cliente plein écran (sinon coach si la cliente est absente)
+                  overlay coach quand présent ; audio = mix de tout ce qui est présent
+      - traverse les reconnexions (on ne jette plus les trous)
+      - garde-fou : après guard_seconds de contenu monté, une vraie coupure
+                    (>= MIN_OVERLAP_SECONDS sans base, ou une déconnexion) termine le montage
+    """
+    points = set()
+    for lst in (cliente_videos, cliente_audios, coach_videos, coach_audios):
+        for t in lst:
+            points.add(t["startMs"])
+            points.add(t["endMs"])
+
+    ordered = sorted(points)
+    if len(ordered) < 2:
+        return []
+
+    intervals = []
+    started = False
+    accumulated = 0.0
+
+    for i in range(len(ordered) - 1):
+        a = ordered[i]
+        b = ordered[i + 1]
+        if b <= a:
+            continue
+        dur = (b - a) / 1000.0
+
+        cv = find_active_track(cliente_videos, a, b)
+        ca = find_active_track(cliente_audios, a, b)
+        kv = find_active_track(coach_videos, a, b)
+        ka = find_active_track(coach_audios, a, b)
+
+        both_video = cv is not None and kv is not None
+
+        # On attend la 1re co-présence pour démarrer
+        if not started:
+            if both_video:
+                started = True
+            else:
+                continue
+
+        # Base vidéo : cliente prioritaire, sinon coach
+        if cv is not None:
+            base_role, base_track = "cliente", cv
+        elif kv is not None:
+            base_role, base_track = "coach", kv
+        else:
+            base_role, base_track = None, None
+
+        disconnection = not both_video
+
+        # Trou total (aucune vidéo)
+        if base_track is None:
+            if accumulated >= guard_seconds and dur >= MIN_OVERLAP_SECONDS:
+                break  # fin du montage
+            continue  # avant le seuil : on enjambe le trou
+
+        # Après le seuil, une vraie déconnexion (un seul présent, segment non négligeable) = fin
+        if disconnection and accumulated >= guard_seconds and dur >= MIN_OVERLAP_SECONDS:
+            break
+
+        seg = {
+            "startMs": a,
+            "endMs": b,
+            "durationSeconds": dur,
+            "baseRole": base_role,
+            "baseKey": base_track["key"],
+            "baseOffset": (a - base_track["startMs"]) / 1000.0,
+            # overlay coach uniquement si la base est la cliente
+            "coachVideoKey": kv["key"] if (kv is not None and base_role == "cliente") else None,
+            "coachVideoOffset": (a - kv["startMs"]) / 1000.0 if (kv is not None and base_role == "cliente") else None,
+            "clienteAudioKey": ca["key"] if ca is not None else None,
+            "clienteAudioOffset": (a - ca["startMs"]) / 1000.0 if ca is not None else None,
+            "coachAudioKey": ka["key"] if ka is not None else None,
+            "coachAudioOffset": (a - ka["startMs"]) / 1000.0 if ka is not None else None,
+        }
+        intervals.append(seg)
+        accumulated += dur
+
+    return merge_and_split(intervals)
+
+
+def merge_and_split(intervals):
+    if not intervals:
+        return []
+
+    # fusion des intervalles contigus aux mêmes sources
+    merged = [intervals[0]]
+    for seg in intervals[1:]:
+        prev = merged[-1]
+        same_sources = (
+            prev["baseKey"] == seg["baseKey"]
+            and prev["coachVideoKey"] == seg["coachVideoKey"]
+            and prev["clienteAudioKey"] == seg["clienteAudioKey"]
+            and prev["coachAudioKey"] == seg["coachAudioKey"]
+        )
+        contiguous = prev["endMs"] == seg["startMs"]
+        if same_sources and contiguous:
+            prev["endMs"] = seg["endMs"]
+            prev["durationSeconds"] = (prev["endMs"] - prev["startMs"]) / 1000.0
+        else:
+            merged.append(seg)
+
+    # découpe des longs segments pour la stabilité Railway
+    final_segments = []
+    for seg in merged:
+        duration = seg["durationSeconds"]
+        if duration <= SEGMENT_MAX_DURATION_SECONDS:
+            final_segments.append(seg)
+            continue
+        chunk_count = math.ceil(duration / SEGMENT_MAX_DURATION_SECONDS)
+        for c in range(chunk_count):
+            offset = c * SEGMENT_MAX_DURATION_SECONDS
+            chunk_dur = min(SEGMENT_MAX_DURATION_SECONDS, duration - offset)
+            chunk = dict(seg)
+            chunk["durationSeconds"] = chunk_dur
+            chunk["baseOffset"] = seg["baseOffset"] + offset
+            if seg["coachVideoKey"] is not None:
+                chunk["coachVideoOffset"] = seg["coachVideoOffset"] + offset
+            if seg["clienteAudioKey"] is not None:
+                chunk["clienteAudioOffset"] = seg["clienteAudioOffset"] + offset
+            if seg["coachAudioKey"] is not None:
+                chunk["coachAudioOffset"] = seg["coachAudioOffset"] + offset
+            final_segments.append(chunk)
+
+    return final_segments
+
+
+def build_segment_command(seg, out_path, local_files_by_key, output_width, output_height, coach_width, video_crf):
+    """Construit la commande ffmpeg d'un segment (entrées dynamiques + filtre)."""
+    inputs = []
+
+    def add_input(path):
+        idx = len(inputs)
+        inputs.append(str(path))
+        return idx
+
+    dur = seg["durationSeconds"]
+    filters = []
+
+    # --- base vidéo (scale+pad : plus de déformation) ---
+    bidx = add_input(local_files_by_key[seg["baseKey"]])
+    filters.append(
+        f"[{bidx}:v]trim=start={seg['baseOffset']}:duration={dur},setpts=PTS-STARTPTS,fps=30,"
+        f"scale={output_width}:{output_height}:force_original_aspect_ratio=decrease,"
+        f"pad={output_width}:{output_height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[base]"
+    )
+
+    # --- overlay coach (haut-droite) si présent ---
+    if seg.get("coachVideoKey"):
+        cidx = add_input(local_files_by_key[seg["coachVideoKey"]])
+        filters.append(
+            f"[{cidx}:v]trim=start={seg['coachVideoOffset']}:duration={dur},setpts=PTS-STARTPTS,fps=30,"
+            f"scale={coach_width}:-2:flags=lanczos,setsar=1[coach]"
+        )
+        filters.append("[base][coach]overlay=W-w-40:40[v]")
+    else:
+        filters.append("[base]copy[v]")
+
+    # --- audio : mix cliente + coach (ce qui est présent) ---
+    audio_labels = []
+    if seg.get("clienteAudioKey"):
+        aidx = add_input(local_files_by_key[seg["clienteAudioKey"]])
+        filters.append(
+            f"[{aidx}:a]atrim=start={seg['clienteAudioOffset']}:duration={dur},asetpts=PTS-STARTPTS[ca]"
+        )
+        audio_labels.append("[ca]")
+    if seg.get("coachAudioKey"):
+        aidx = add_input(local_files_by_key[seg["coachAudioKey"]])
+        filters.append(
+            f"[{aidx}:a]atrim=start={seg['coachAudioOffset']}:duration={dur},asetpts=PTS-STARTPTS[ka]"
+        )
+        audio_labels.append("[ka]")
+
+    if len(audio_labels) == 2:
+        filters.append(f"{audio_labels[0]}{audio_labels[1]}amix=inputs=2:duration=longest:normalize=0[araw]")
+    elif len(audio_labels) == 1:
+        filters.append(f"{audio_labels[0]}aresample=48000[araw]")
+    else:
+        filters.append(f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={dur}[araw]")
+
+    filters.append("[araw]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a]")
+
+    filter_complex = ";".join(filters)
+
+    cmd = ["ffmpeg", "-y", "-threads", "2"]
+    for p in inputs:
+        cmd += ["-i", p]
+    cmd += [
+        "-filter_complex", filter_complex,
+        "-map", "[v]", "-map", "[a]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(video_crf),
+        "-pix_fmt", "yuv420p", "-r", "30",
+        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+        str(out_path),
+    ]
+    return cmd
+
+
+# =========================
+# ROUTES
+# =========================
+@app.get("/")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/process-session")
+def process_session(payload: ProcessSessionPayload, x_api_key: str = Header(default="")):
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="invalid api key")
+
+    s3 = get_s3()
+
+    downloaded_files = []
+    converted_files = []
+    processed_files = []
+    skipped_files = []
+
+    print(f"[PROCESS] received {len(payload.files)} files", flush=True)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+
+        for i, file in enumerate(payload.files, start=1):
+            role = file.role or detect_role(file.finalName)
+            participant_name = file.participantName or file.finalName.split(" - ")[0].strip()
+
+            if role == "cliente" and payload.clienteName and not same_client_name(participant_name, payload.clienteName):
+                skipped_files.append({
+                    "bucket": file.bucket, "key": file.key, "finalName": file.finalName,
+                    "reason": f"other client participant: {participant_name}"
+                })
+                continue
+
+            local_input = tmp / f"{i:02d} - {safe_filename(file.finalName)}"
+            print(f"[PROCESS] download s3://{file.bucket}/{file.key} -> {local_input}", flush=True)
+            s3.download_file(file.bucket, file.key, str(local_input))
+
+            size_bytes = local_input.stat().st_size
+            lower = file.finalName.lower()
+
+            key_meta = extract_key_metadata(file.key)
+            stream_start_ms = key_meta["segmentStartMs"]
+            participant_id = key_meta["participantId"]
+
+            if lower.endswith(".webm") and size_bytes < MIN_VIDEO_BYTES:
+                skipped_files.append({"bucket": file.bucket, "key": file.key, "finalName": file.finalName,
+                                      "sizeBytes": size_bytes, "reason": "video too small"})
+                continue
+
+            if lower.endswith(".weba") and size_bytes < MIN_AUDIO_BYTES:
+                skipped_files.append({"bucket": file.bucket, "key": file.key, "finalName": file.finalName,
+                                      "sizeBytes": size_bytes, "reason": "audio too small"})
+                continue
+
+            downloaded_files.append({
+                "bucket": file.bucket, "key": file.key, "finalName": file.finalName,
+                "localPath": str(local_input), "sizeBytes": size_bytes, "participantName": participant_name
+            })
+
+            if lower.endswith(".weba"):
+                local_output = tmp / replace_extension(local_input.name, ".mp3")
+                display_name = replace_extension(file.finalName, ".mp3")
+                stored_name = build_unique_processed_filename(display_name, file.key)
+
+                run_ffmpeg([
+                    "ffmpeg", "-y", "-i", str(local_input),
+                    "-vn", "-acodec", "libmp3lame", "-q:a", "4",
+                    str(local_output)
+                ])
+
+                duration_seconds = ffprobe_duration_seconds(str(local_output))
+                converted_files.append({
+                    "sourceFinalName": file.finalName, "sourceKey": file.key,
+                    "participantName": participant_name, "participantId": participant_id,
+                    "displayFinalName": display_name, "storedFinalName": stored_name,
+                    "convertedPath": str(local_output), "convertedSizeBytes": local_output.stat().st_size,
+                    "type": "audio", "role": role,
+                    "streamStartMs": stream_start_ms, "durationSeconds": duration_seconds
+                })
+
+            elif lower.endswith(".webm"):
+                local_output = tmp / replace_extension(local_input.name, ".mp4")
+                display_name = replace_extension(file.finalName, ".mp4")
+                stored_name = build_unique_processed_filename(display_name, file.key)
+
+                # CORRECTION DÉFORMATION : scale + pad (proportions conservées),
+                # au lieu de l'ancien scale=1920:1080 qui étirait l'image.
+                run_ffmpeg([
+                    "ffmpeg", "-y", "-i", str(local_input),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-vf",
+                    "fps=30,"
+                    "scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,"
+                    "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+                    str(local_output)
+                ])
+
+                duration_seconds = ffprobe_duration_seconds(str(local_output))
+                converted_files.append({
+                    "sourceFinalName": file.finalName, "sourceKey": file.key,
+                    "participantName": participant_name, "participantId": participant_id,
+                    "displayFinalName": display_name, "storedFinalName": stored_name,
+                    "convertedPath": str(local_output), "convertedSizeBytes": local_output.stat().st_size,
+                    "type": "video", "role": role,
+                    "streamStartMs": stream_start_ms, "durationSeconds": duration_seconds
+                })
+
+        print(f"[PROCESS] kept {len(converted_files)} converted files after filtering", flush=True)
+
+        for item in converted_files:
+            processed_key = build_processed_key(item["storedFinalName"], payload.date, payload.coachName, payload.clienteName)
+            print(f"[PROCESS] upload {item['convertedPath']} -> s3://{S3_BUCKET_ENV}/{processed_key}", flush=True)
+            s3.upload_file(item["convertedPath"], S3_BUCKET_ENV, processed_key)
+            processed_files.append({
+                "bucket": S3_BUCKET_ENV, "key": processed_key,
+                "participantName": item["participantName"], "participantId": item["participantId"],
+                "displayFinalName": item["displayFinalName"], "storedFinalName": item["storedFinalName"],
+                "sizeBytes": item["convertedSizeBytes"], "type": item["type"], "role": item["role"],
+                "streamStartMs": item["streamStartMs"], "durationSeconds": item["durationSeconds"]
+            })
+
+        manifest = {
+            "meetingId": payload.meetingId, "room": payload.room, "date": payload.date,
+            "coachName": payload.coachName, "clienteName": payload.clienteName,
+            "label": build_session_label(payload.date, payload.coachName, payload.clienteName),
+            "processedFiles": processed_files,
+        }
+        manifest_path = tmp / "_session_manifest.json"
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        manifest_key = build_manifest_key(payload.date, payload.coachName, payload.clienteName)
+        print(f"[PROCESS] upload manifest -> s3://{S3_BUCKET_ENV}/{manifest_key}", flush=True)
+        s3.upload_file(str(manifest_path), S3_BUCKET_ENV, manifest_key)
+
+    return {
+        "status": "processed", "meetingId": payload.meetingId, "room": payload.room, "date": payload.date,
+        "coachName": payload.coachName, "clienteName": payload.clienteName, "fileCount": payload.fileCount,
+        "downloadedCount": len(downloaded_files), "convertedCount": len(converted_files),
+        "uploadedProcessedCount": len(processed_files), "skippedCount": len(skipped_files),
+        "files": downloaded_files, "convertedFiles": converted_files, "processedFiles": processed_files,
+        "manifestKey": build_manifest_key(payload.date, payload.coachName, payload.clienteName),
+        "skippedFiles": skipped_files
+    }
+
+
+@app.post("/build-final-video")
+def build_final_video(payload: BuildFinalVideoPayload, x_api_key: str = Header(default="")):
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="invalid api key")
+
+    s3 = get_s3()
+    manifest_key = build_manifest_key(payload.date, payload.coachName, payload.clienteName)
+    print(f"[FINAL] download manifest s3://{S3_BUCKET_ENV}/{manifest_key}", flush=True)
+
+    output_width = int(payload.outputWidth or 1920)
+    output_height = int(payload.outputHeight or 1080)
+    coach_width = int(payload.coachWidth or 360)
+    video_crf = str(payload.videoCrf or 18)
+    guard_seconds = float((payload.safetyMinutes or 60) * 60)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        local_manifest = tmp / "_session_manifest.json"
+
+        try:
+            s3.download_file(S3_BUCKET_ENV, manifest_key, str(local_manifest))
+        except Exception as e:
+            raise HTTPException(status_code=404, detail=f"manifest not found for this session: {str(e)}")
+
+        manifest = json.loads(local_manifest.read_text(encoding="utf-8"))
+        processed_files = manifest.get("processedFiles", [])
+        if not processed_files:
+            raise HTTPException(status_code=404, detail="no processed files found in manifest")
+
+        # filtre cliente ciblée
+        filtered_processed = []
+        for f in processed_files:
+            participant_name = f.get("participantName") or ""
+            role = f.get("role")
+            if role == "cliente" and payload.clienteName and not same_client_name(participant_name, payload.clienteName):
+                continue
+            filtered_processed.append(f)
+
+        print(f"[FINAL] processed_files total={len(processed_files)} filtered={len(filtered_processed)}", flush=True)
+        if not filtered_processed:
+            raise HTTPException(status_code=404, detail="no processed files left after client filtering")
+
+        tracks = []
+        for f in filtered_processed:
+            start_ms = f.get("streamStartMs")
+            duration_s = float(f.get("durationSeconds") or 0)
+            if start_ms is None or duration_s <= 0:
+                continue
+            tracks.append({
+                "key": f["key"], "role": f["role"], "type": f["type"],
+                "participantName": f.get("participantName"), "participantId": f.get("participantId"),
+                "storedFinalName": f.get("storedFinalName") or f["key"].split("/")[-1],
+                "startMs": int(start_ms), "endMs": int(start_ms + duration_s * 1000),
+                "durationSeconds": duration_s,
+            })
+
+        cliente_videos = [t for t in tracks if t["role"] == "cliente" and t["type"] == "video"]
+        cliente_audios = [t for t in tracks if t["role"] == "cliente" and t["type"] == "audio"]
+        coach_videos = [t for t in tracks if t["role"] == "coach" and t["type"] == "video"]
+        coach_audios = [t for t in tracks if t["role"] == "coach" and t["type"] == "audio"]
+
+        print(f"[FINAL] cliente_videos={len(cliente_videos)} cliente_audios={len(cliente_audios)} "
+              f"coach_videos={len(coach_videos)} coach_audios={len(coach_audios)}", flush=True)
+
+        if not cliente_videos:
+            raise HTTPException(status_code=400, detail="missing cliente video tracks")
+        if not coach_videos:
+            raise HTTPException(status_code=400, detail="missing coach video tracks")
+
+        timeline = build_timeline(cliente_videos, cliente_audios, coach_videos, coach_audios, guard_seconds)
+        print(f"[FINAL] timeline_segments={len(timeline)}", flush=True)
+        if not timeline:
+            raise HTTPException(status_code=400, detail="no co-presence segment found (coach + cliente never together)")
+
+        # téléchargement des pistes nécessaires
+        needed_keys = set()
+        for seg in timeline:
+            needed_keys.add(seg["baseKey"])
+            for k in ("coachVideoKey", "clienteAudioKey", "coachAudioKey"):
+                if seg.get(k):
+                    needed_keys.add(seg[k])
+
+        name_by_key = {t["key"]: t["storedFinalName"] for t in tracks}
+        local_files_by_key = {}
+        for key in needed_keys:
+            local_path = tmp / safe_filename(name_by_key[key])
+            print(f"[FINAL] download track s3://{S3_BUCKET_ENV}/{key} -> {local_path}", flush=True)
+            s3.download_file(S3_BUCKET_ENV, key, str(local_path))
+            local_files_by_key[key] = local_path
+
+        rendered_segments = []
+        for idx, seg in enumerate(timeline, start=1):
+            segment_output = tmp / f"segment_{idx:03d}.mp4"
+            print(
+                f"[FINAL][SEGMENT {idx}] base={seg['baseRole']} duration={round(seg['durationSeconds'],3)}s "
+                f"coachOverlay={'yes' if seg.get('coachVideoKey') else 'no'} "
+                f"audio={'+'.join([x for x in (['cliente'] if seg.get('clienteAudioKey') else []) + (['coach'] if seg.get('coachAudioKey') else [])]) or 'none'}",
+                flush=True
+            )
+            cmd = build_segment_command(seg, segment_output, local_files_by_key,
+                                        output_width, output_height, coach_width, video_crf)
+            run_ffmpeg(cmd)
+            if not segment_output.exists() or segment_output.stat().st_size == 0:
+                raise HTTPException(status_code=500, detail=f"rendered segment is empty: {segment_output.name}")
+            rendered_segments.append(segment_output)
+
+        if not rendered_segments:
+            raise HTTPException(status_code=500, detail="no rendered segments produced")
+
+        concat_list = tmp / "concat_list.txt"
+        concat_content = "\n".join(f"file '{escape_concat_path(s)}'" for s in rendered_segments) + "\n"
+        concat_list.write_text(concat_content, encoding="utf-8")
+        print(f"[FINAL] concat_list content:\n{concat_content}", flush=True)
+
+        final_output_name = safe_filename(build_final_filename(payload.date, payload.coachName, payload.clienteName))
+        final_output = tmp / final_output_name
+
+        print("[FINAL] concatenating segments", flush=True)
+        run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(final_output)])
+
+        if not final_output.exists() or final_output.stat().st_size == 0:
+            raise HTTPException(status_code=500, detail="final output is empty after concat")
+
+        final_key = build_final_key(payload.date, payload.coachName, payload.clienteName)
+        print(f"[FINAL] upload final -> s3://{S3_BUCKET_ENV}/{final_key}", flush=True)
+        s3.upload_file(str(final_output), S3_BUCKET_ENV, final_key)
+
+        total_duration = sum(float(seg["durationSeconds"]) for seg in timeline)
+
+        return {
+            "status": "finalized", "meetingId": payload.meetingId, "room": payload.room, "date": payload.date,
+            "coachName": payload.coachName, "clienteName": payload.clienteName,
+            "timelineSegmentCount": len(timeline), "renderedDurationSeconds": round(total_duration, 2),
+            "finalVideo": {
+                "bucket": S3_BUCKET_ENV, "key": final_key, "finalName": final_output_name,
+                "sizeBytes": final_output.stat().st_size
+            }
+        }
