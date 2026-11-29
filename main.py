@@ -8,8 +8,15 @@ import unicodedata
 from pathlib import Path
 from typing import List, Optional
 
+import io
+import time
+import shutil
+import zipfile
+import urllib.request
+import urllib.error
+
 import boto3
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, BackgroundTasks
 from pydantic import BaseModel
 
 app = FastAPI()
@@ -17,6 +24,17 @@ app = FastAPI()
 API_KEY = os.environ.get("API_KEY", "")
 AWS_REGION = os.environ.get("AWS_DEFAULT_REGION", "")
 S3_BUCKET_ENV = os.environ.get("S3_BUCKET", "")
+
+# --- Rangement Drive (ajout 29/11/2026) ---
+# rclone lit sa config dans les variables d'environnement Railway :
+#   RCLONE_CONFIG_GDRIVE_TYPE=drive  RCLONE_CONFIG_GDRIVE_SCOPE=drive  RCLONE_CONFIG_GDRIVE_TOKEN={...}
+# (+ RCLONE_CONFIG_GDRIVE_CLIENT_ID / _CLIENT_SECRET si présents dans le rclone.conf du Mac)
+RCLONE_REMOTE = os.environ.get("RCLONE_REMOTE", "gdrive")
+DRIVE_FALLBACK_FOLDER_ID = os.environ.get("DRIVE_FALLBACK_FOLDER_ID", "")  # « Séances de test a ranger »
+AIRTABLE_TOKEN = os.environ.get("AIRTABLE_TOKEN", "")
+AIRTABLE_SEANCES_BASE = os.environ.get("AIRTABLE_SEANCES_BASE", "appC1INLXP3qyhIxj")
+AIRTABLE_SEANCES_TABLE = os.environ.get("AIRTABLE_SEANCES_TABLE", "tbll15ehbzjCXUbwr")
+RCLONE_DOWNLOAD_URL = "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
 
 MIN_VIDEO_BYTES = 50000
 MIN_AUDIO_BYTES = 10000
@@ -74,6 +92,11 @@ class BuildFinalVideoPayload(BaseModel):
     videoCrf: Optional[int] = 18
     # Garde-fou de fin, en minutes de contenu monté (défaut 60).
     safetyMinutes: Optional[int] = 60
+
+    # Rangement Drive (envoyés par n8n 2_TEST, tous optionnels) :
+    sessionType: Optional[str] = None        # "Test de niveau" | "Bilan S12" | "Bilan trimestriel"
+    driveFolderId: Optional[str] = None      # ID du dossier Drive perso de la cliente (CRM « Lien GDRIVE perso »)
+    airtableRecordId: Optional[str] = None   # ID de la ligne Séances à cocher « Seance dans le drive »
 
 
 # =========================
@@ -183,15 +206,120 @@ def build_manifest_key(date_value: Optional[str], coach_name: Optional[str], cli
     return f"{prefix}/_session_manifest.json"
 
 
-def build_final_filename(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str]) -> str:
-    label = build_session_label(date_value, coach_name, cliente_name)
-    return f"{label}.mp4"
+def is_bilan(session_type: Optional[str]) -> bool:
+    return str(session_type or "").strip().lower().startswith("bilan")
 
 
-def build_final_key(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str]) -> str:
-    folder_name = safe_filename(build_session_label(date_value, coach_name, cliente_name))
-    final_filename = safe_filename(build_final_filename(date_value, coach_name, cliente_name))
-    return f"final/{folder_name}/{final_filename}"
+def build_final_label(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str],
+                      session_type: Optional[str] = None) -> str:
+    # Nom du fichier final : « Seance test de … » pour un test de niveau, « Seance BILAN de … » pour un bilan
+    # (S12 ou trimestriel). Les dossiers processed/ gardent le libellé « test » (produits avant de connaître le type).
+    coach_first = extract_first_name(coach_name, "coach")
+    cliente_first = extract_first_name(cliente_name, "cliente")
+    date_fr = format_date_fr(date_value)
+    kind = "BILAN" if is_bilan(session_type) else "test"
+    return strip_accents(f"Seance {kind} de {cliente_first} avec {coach_first} du {date_fr}")
+
+
+def build_final_filename(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str],
+                         session_type: Optional[str] = None) -> str:
+    return f"{build_final_label(date_value, coach_name, cliente_name, session_type)}.mp4"
+
+
+def build_final_key(date_value: Optional[str], coach_name: Optional[str], cliente_name: Optional[str],
+                    session_type: Optional[str] = None) -> str:
+    # Copie de secours S3 (utilisée seulement si le dépôt Drive échoue).
+    label = safe_filename(build_final_label(date_value, coach_name, cliente_name, session_type))
+    return f"final/{label}/{label}.mp4"
+
+
+# =========================
+# DRIVE (rclone) + AIRTABLE
+# =========================
+_RCLONE_BIN: Optional[str] = None
+
+
+def get_rclone() -> str:
+    """Retourne le chemin de rclone ; le télécharge (binaire statique) s'il n'est pas installé."""
+    global _RCLONE_BIN
+    if _RCLONE_BIN and Path(_RCLONE_BIN).exists():
+        return _RCLONE_BIN
+    found = shutil.which("rclone")
+    if found:
+        _RCLONE_BIN = found
+        return found
+    target_dir = Path(tempfile.gettempdir()) / "rclone-bin"
+    target = target_dir / "rclone"
+    if not target.exists():
+        print(f"[DRIVE] rclone absent, téléchargement depuis {RCLONE_DOWNLOAD_URL}", flush=True)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(RCLONE_DOWNLOAD_URL, timeout=120) as r:
+            data = r.read()
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            member = next(n for n in z.namelist() if n.endswith("/rclone"))
+            target.write_bytes(z.read(member))
+        target.chmod(0o755)
+    _RCLONE_BIN = str(target)
+    return _RCLONE_BIN
+
+
+def rclone_drive_configured() -> bool:
+    return bool(os.environ.get(f"RCLONE_CONFIG_{RCLONE_REMOTE.upper()}_TOKEN"))
+
+
+def upload_to_drive(local_path: Path, folder_id: str, file_name: str) -> dict:
+    """Dépose local_path dans le dossier Drive folder_id sous le nom file_name, vérifie la taille,
+    renvoie {id, size, url}. Lève une exception si quoi que ce soit cloche."""
+    rclone = get_rclone()
+    dest = f"{RCLONE_REMOTE}:{file_name}"
+    base = [rclone, "--drive-root-folder-id", folder_id, "--retries", "5", "--low-level-retries", "20",
+            "--drive-chunk-size", "64M"]
+    print(f"[DRIVE] upload {local_path.name} -> dossier {folder_id} / « {file_name} »", flush=True)
+    r = subprocess.run(base + ["copyto", str(local_path), dest], capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0:
+        raise RuntimeError(f"rclone copyto a échoué ({r.returncode}): {r.stderr[-800:]}")
+    r = subprocess.run(base + ["lsjson", "--files-only", f"{RCLONE_REMOTE}:"], capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError(f"rclone lsjson a échoué: {r.stderr[-500:]}")
+    entries = [e for e in json.loads(r.stdout or "[]") if e.get("Name") == file_name]
+    if not entries:
+        raise RuntimeError("fichier introuvable sur Drive après copie")
+    entry = entries[0]
+    local_size = local_path.stat().st_size
+    if int(entry.get("Size") or -1) != local_size:
+        raise RuntimeError(f"taille différente sur Drive ({entry.get('Size')} ≠ {local_size})")
+    file_id = entry.get("ID") or ""
+    return {"id": file_id, "size": local_size,
+            "url": f"https://drive.google.com/file/d/{file_id}/view" if file_id else ""}
+
+
+def airtable_mark_in_drive(record_id: str, video_url: str = "") -> None:
+    """Coche « Seance dans le drive » (+ URL de la vidéo) sur la ligne Séances."""
+    if not (AIRTABLE_TOKEN and record_id):
+        print("[AIRTABLE] token ou record_id absent, pas de mise à jour", flush=True)
+        return
+    fields = {"Seance dans le drive": True}
+    if video_url:
+        fields["Vidéo séance (Drive)"] = video_url
+    body = json.dumps({"fields": fields}).encode("utf-8")
+    url = f"https://api.airtable.com/v0/{AIRTABLE_SEANCES_BASE}/{AIRTABLE_SEANCES_TABLE}/{record_id}"
+    req = urllib.request.Request(url, data=body, method="PATCH", headers={
+        "Authorization": f"Bearer {AIRTABLE_TOKEN}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            print(f"[AIRTABLE] ligne {record_id} mise à jour (HTTP {r.status})", flush=True)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")[:300]
+        if "UNKNOWN_FIELD_NAME" in detail and "Vidéo séance (Drive)" in fields:
+            # Champ URL pas (encore) créé dans Airtable : on coche au moins la case.
+            fields.pop("Vidéo séance (Drive)", None)
+            req = urllib.request.Request(url, data=json.dumps({"fields": fields}).encode("utf-8"), method="PATCH",
+                                         headers={"Authorization": f"Bearer {AIRTABLE_TOKEN}",
+                                                  "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                print(f"[AIRTABLE] ligne {record_id} cochée sans URL (HTTP {r.status})", flush=True)
+        else:
+            raise RuntimeError(f"Airtable PATCH {e.code}: {detail}")
 
 
 def extract_key_metadata(key: str) -> dict:
@@ -475,9 +603,22 @@ def build_segment_command(seg, out_path, local_files_by_key, output_width, outpu
 # =========================
 # ROUTES
 # =========================
+@app.on_event("startup")
+def _warm_rclone():
+    # Télécharge rclone au démarrage (et pas au milieu d'un montage). Non bloquant si ça échoue.
+    try:
+        if rclone_drive_configured():
+            print(f"[DRIVE] rclone prêt : {get_rclone()}", flush=True)
+        else:
+            print("[DRIVE] RCLONE_CONFIG_*_TOKEN absent : dépôt Drive désactivé, copie S3 final/ uniquement", flush=True)
+    except Exception as e:
+        print(f"[DRIVE] préchauffage rclone impossible : {e}", flush=True)
+
+
 @app.get("/")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "drive": rclone_drive_configured(), "airtable": bool(AIRTABLE_TOKEN),
+            "fallbackFolder": bool(DRIVE_FALLBACK_FOLDER_ID)}
 
 
 @app.post("/process-session")
@@ -621,10 +762,39 @@ def process_session(payload: ProcessSessionPayload, x_api_key: str = Header(defa
 
 
 @app.post("/build-final-video")
-def build_final_video(payload: BuildFinalVideoPayload, x_api_key: str = Header(default="")):
+def build_final_video(payload: BuildFinalVideoPayload, background: BackgroundTasks, x_api_key: str = Header(default="")):
+    """Lance le montage final EN TÂCHE DE FOND et répond tout de suite (le proxy Railway coupait à 5 min → 502).
+    À la fin : dépôt du MP4 dans le dossier Drive de la cliente (ou le dossier de repli), case Airtable cochée,
+    et copie de secours sur S3 final/ seulement si le dépôt Drive a échoué."""
     if x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="invalid api key")
 
+    # Vérifie que le manifest existe avant d'accepter (erreur immédiate et visible côté n8n).
+    manifest_key = build_manifest_key(payload.date, payload.coachName, payload.clienteName)
+    try:
+        get_s3().head_object(Bucket=S3_BUCKET_ENV, Key=manifest_key)
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"manifest not found for this session: {str(e)}")
+
+    label = build_final_label(payload.date, payload.coachName, payload.clienteName, payload.sessionType)
+    folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
+    destination = ("dossier perso" if (payload.driveFolderId or "").strip()
+                   else ("dossier de repli" if DRIVE_FALLBACK_FOLDER_ID else "S3 final/ (Drive non configuré)"))
+    background.add_task(_build_final_video_job, payload)
+    return {"status": "accepted", "meetingId": payload.meetingId, "room": payload.room,
+            "finalName": f"{label}.mp4", "sessionType": payload.sessionType or "Test de niveau",
+            "driveDestination": destination, "driveFolderId": folder_id or None,
+            "airtableRecordId": payload.airtableRecordId}
+
+
+def _build_final_video_job(payload: BuildFinalVideoPayload):
+    try:
+        _build_final_video_impl(payload)
+    except Exception as e:
+        print(f"[FINAL][ERREUR] {payload.room} : {e}", flush=True)
+
+
+def _build_final_video_impl(payload: BuildFinalVideoPayload):
     s3 = get_s3()
     manifest_key = build_manifest_key(payload.date, payload.coachName, payload.clienteName)
     print(f"[FINAL] download manifest s3://{S3_BUCKET_ENV}/{manifest_key}", flush=True)
@@ -734,7 +904,8 @@ def build_final_video(payload: BuildFinalVideoPayload, x_api_key: str = Header(d
         concat_list.write_text(concat_content, encoding="utf-8")
         print(f"[FINAL] concat_list content:\n{concat_content}", flush=True)
 
-        final_output_name = safe_filename(build_final_filename(payload.date, payload.coachName, payload.clienteName))
+        final_output_name = safe_filename(build_final_filename(payload.date, payload.coachName, payload.clienteName,
+                                                                payload.sessionType))
         final_output = tmp / final_output_name
 
         print("[FINAL] concatenating segments", flush=True)
@@ -743,18 +914,32 @@ def build_final_video(payload: BuildFinalVideoPayload, x_api_key: str = Header(d
         if not final_output.exists() or final_output.stat().st_size == 0:
             raise HTTPException(status_code=500, detail="final output is empty after concat")
 
-        final_key = build_final_key(payload.date, payload.coachName, payload.clienteName)
-        print(f"[FINAL] upload final -> s3://{S3_BUCKET_ENV}/{final_key}", flush=True)
-        s3.upload_file(str(final_output), S3_BUCKET_ENV, final_key)
-
         total_duration = sum(float(seg["durationSeconds"]) for seg in timeline)
+        print(f"[FINAL] montage terminé : {final_output_name} ({final_output.stat().st_size} octets, "
+              f"{round(total_duration)} s)", flush=True)
 
-        return {
-            "status": "finalized", "meetingId": payload.meetingId, "room": payload.room, "date": payload.date,
-            "coachName": payload.coachName, "clienteName": payload.clienteName,
-            "timelineSegmentCount": len(timeline), "renderedDurationSeconds": round(total_duration, 2),
-            "finalVideo": {
-                "bucket": S3_BUCKET_ENV, "key": final_key, "finalName": final_output_name,
-                "sizeBytes": final_output.stat().st_size
-            }
-        }
+        # --- Dépôt Drive (dossier perso de la cliente, sinon dossier de repli) ---
+        folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
+        drive_result = None
+        if folder_id and rclone_drive_configured():
+            try:
+                drive_result = upload_to_drive(final_output, folder_id, final_output_name)
+                print(f"[DRIVE] OK -> {drive_result.get('url') or drive_result.get('id')}", flush=True)
+            except Exception as e:
+                print(f"[DRIVE][ERREUR] {e}", flush=True)
+        else:
+            print("[DRIVE] pas de dossier cible ou rclone non configuré, copie S3 uniquement", flush=True)
+
+        if drive_result:
+            try:
+                airtable_mark_in_drive(payload.airtableRecordId or "", drive_result.get("url", ""))
+            except Exception as e:
+                print(f"[AIRTABLE][ERREUR] {e}", flush=True)
+            return {"status": "finalized", "finalName": final_output_name, "drive": drive_result}
+
+        # --- Repli : copie S3 final/ (comme avant), à ranger à la main ou avec ranger_seances_test.sh ---
+        final_key = build_final_key(payload.date, payload.coachName, payload.clienteName, payload.sessionType)
+        print(f"[FINAL] repli : upload -> s3://{S3_BUCKET_ENV}/{final_key}", flush=True)
+        s3.upload_file(str(final_output), S3_BUCKET_ENV, final_key)
+        return {"status": "finalized_s3_only", "finalName": final_output_name,
+                "finalVideo": {"bucket": S3_BUCKET_ENV, "key": final_key, "sizeBytes": final_output.stat().st_size}}
