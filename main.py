@@ -35,7 +35,7 @@ AIRTABLE_TOKEN = os.environ.get("AIRTABLE_TOKEN", "")
 AIRTABLE_SEANCES_BASE = os.environ.get("AIRTABLE_SEANCES_BASE", "appC1INLXP3qyhIxj")
 AIRTABLE_SEANCES_TABLE = os.environ.get("AIRTABLE_SEANCES_TABLE", "tbll15ehbzjCXUbwr")
 RCLONE_DOWNLOAD_URL = "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
-RCLONE_DOWNLOAD_URL_FALLBACK = "https://github.com/rclone/rclone/releases/latest/download/rclone-linux-amd64.zip"
+RCLONE_DOWNLOAD_URL_FALLBACK = "https://beta.rclone.org/rclone-beta-latest-linux-amd64.zip"
 # Mieux : installer rclone au build via RAILPACK_DEPLOY_APT_PACKAGES="ffmpeg rclone" (alors aucun téléchargement).
 
 MIN_VIDEO_BYTES = 50000
