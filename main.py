@@ -35,6 +35,8 @@ AIRTABLE_TOKEN = os.environ.get("AIRTABLE_TOKEN", "")
 AIRTABLE_SEANCES_BASE = os.environ.get("AIRTABLE_SEANCES_BASE", "appC1INLXP3qyhIxj")
 AIRTABLE_SEANCES_TABLE = os.environ.get("AIRTABLE_SEANCES_TABLE", "tbll15ehbzjCXUbwr")
 RCLONE_DOWNLOAD_URL = "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
+RCLONE_DOWNLOAD_URL_FALLBACK = "https://github.com/rclone/rclone/releases/latest/download/rclone-linux-amd64.zip"
+# Mieux : installer rclone au build via RAILPACK_DEPLOY_APT_PACKAGES="ffmpeg rclone" (alors aucun téléchargement).
 
 MIN_VIDEO_BYTES = 50000
 MIN_AUDIO_BYTES = 10000
@@ -251,10 +253,22 @@ def get_rclone() -> str:
     target_dir = Path(tempfile.gettempdir()) / "rclone-bin"
     target = target_dir / "rclone"
     if not target.exists():
-        print(f"[DRIVE] rclone absent, téléchargement depuis {RCLONE_DOWNLOAD_URL}", flush=True)
         target_dir.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(RCLONE_DOWNLOAD_URL, timeout=120) as r:
-            data = r.read()
+        data = None
+        last_err = None
+        for url in (RCLONE_DOWNLOAD_URL, RCLONE_DOWNLOAD_URL_FALLBACK):
+            try:
+                print(f"[DRIVE] rclone absent, téléchargement depuis {url}", flush=True)
+                # downloads.rclone.org renvoie 403 sans User-Agent de navigateur.
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (fit-routine montage)"})
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    data = r.read()
+                break
+            except Exception as e:
+                last_err = e
+                print(f"[DRIVE] échec depuis {url} : {e}", flush=True)
+        if data is None:
+            raise RuntimeError(f"téléchargement rclone impossible : {last_err}")
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             member = next(n for n in z.namelist() if n.endswith("/rclone"))
             target.write_bytes(z.read(member))
