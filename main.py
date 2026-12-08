@@ -46,6 +46,25 @@ HEAVY_JOB_LOCK = threading.Lock()
 _PROCESS_IN_FLIGHT = set()
 _PROCESS_IN_FLIGHT_LOCK = threading.Lock()
 
+def _allocated_cpus() -> int:
+    """Nombre de vCPU réellement alloués au conteneur (quota cgroup), sinon os.cpu_count()."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+        if quota != "max":
+            return max(1, int(int(quota) / int(period)))
+    except Exception:
+        pass
+    return max(1, os.cpu_count() or 2)
+
+
+# Threads ffmpeg : avant, fixé à 2. Un seul gros travail tourne à la fois → on lui donne toute la machine.
+FFMPEG_THREADS = os.environ.get("FFMPEG_THREADS") or str(min(_allocated_cpus(), 16))
+# Morceaux de montage plus courts que ça (ex. 0,005 s entre deux reconnexions) : ignorés, invisibles à l'œil.
+MIN_SEGMENT_SECONDS = 0.5
+# Optionnel : URL (webhook n8n) appelée en POST si une conversion ou un montage échoue en arrière-plan.
+ALERT_WEBHOOK_URL = os.environ.get("ALERT_WEBHOOK_URL", "")
+_FINAL_IN_FLIGHT = set()
+
 MIN_VIDEO_BYTES = 50000
 MIN_AUDIO_BYTES = 10000
 MIN_OVERLAP_SECONDS = 3.0
@@ -553,29 +572,32 @@ def merge_and_split(intervals):
 
 def build_segment_command(seg, out_path, local_files_by_key, output_width, output_height, coach_width, video_crf):
     """Construit la commande ffmpeg d'un segment (entrées dynamiques + filtre)."""
+    # AVANT : trim=start=XXXX dans le filtre → ffmpeg décodait tout le fichier depuis 0 jusqu'au point de
+    # découpe, pour chaque morceau (le morceau de la minute 60 relisait 60 min de vidéo).
+    # MAINTENANT : -ss/-t placés AVANT -i → ffmpeg saute directement au bon endroit (précis à l'image près
+    # quand on réencode) et ne lit que la durée utile.
     inputs = []
-
-    def add_input(path):
-        idx = len(inputs)
-        inputs.append(str(path))
-        return idx
-
     dur = seg["durationSeconds"]
+
+    def add_input(path, offset):
+        idx = len(inputs)
+        inputs.append((str(path), max(0.0, float(offset or 0))))
+        return idx
     filters = []
 
     # --- base vidéo (scale+pad : plus de déformation) ---
-    bidx = add_input(local_files_by_key[seg["baseKey"]])
+    bidx = add_input(local_files_by_key[seg["baseKey"]], seg["baseOffset"])
     filters.append(
-        f"[{bidx}:v]trim=start={seg['baseOffset']}:duration={dur},setpts=PTS-STARTPTS,fps=30,"
+        f"[{bidx}:v]setpts=PTS-STARTPTS,fps=30,"
         f"scale={output_width}:{output_height}:force_original_aspect_ratio=decrease,"
         f"pad={output_width}:{output_height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[base]"
     )
 
     # --- overlay coach (haut-droite) si présent ---
     if seg.get("coachVideoKey"):
-        cidx = add_input(local_files_by_key[seg["coachVideoKey"]])
+        cidx = add_input(local_files_by_key[seg["coachVideoKey"]], seg["coachVideoOffset"])
         filters.append(
-            f"[{cidx}:v]trim=start={seg['coachVideoOffset']}:duration={dur},setpts=PTS-STARTPTS,fps=30,"
+            f"[{cidx}:v]setpts=PTS-STARTPTS,fps=30,"
             f"scale={coach_width}:-2:flags=lanczos,setsar=1[coach]"
         )
         filters.append("[base][coach]overlay=W-w-40:40[v]")
@@ -585,15 +607,15 @@ def build_segment_command(seg, out_path, local_files_by_key, output_width, outpu
     # --- audio : mix cliente + coach (ce qui est présent) ---
     audio_labels = []
     if seg.get("clienteAudioKey"):
-        aidx = add_input(local_files_by_key[seg["clienteAudioKey"]])
+        aidx = add_input(local_files_by_key[seg["clienteAudioKey"]], seg["clienteAudioOffset"])
         filters.append(
-            f"[{aidx}:a]atrim=start={seg['clienteAudioOffset']}:duration={dur},asetpts=PTS-STARTPTS[ca]"
+            f"[{aidx}:a]asetpts=PTS-STARTPTS[ca]"
         )
         audio_labels.append("[ca]")
     if seg.get("coachAudioKey"):
-        aidx = add_input(local_files_by_key[seg["coachAudioKey"]])
+        aidx = add_input(local_files_by_key[seg["coachAudioKey"]], seg["coachAudioOffset"])
         filters.append(
-            f"[{aidx}:a]atrim=start={seg['coachAudioOffset']}:duration={dur},asetpts=PTS-STARTPTS[ka]"
+            f"[{aidx}:a]asetpts=PTS-STARTPTS[ka]"
         )
         audio_labels.append("[ka]")
 
@@ -608,12 +630,12 @@ def build_segment_command(seg, out_path, local_files_by_key, output_width, outpu
 
     filter_complex = ";".join(filters)
 
-    cmd = ["ffmpeg", "-y", "-threads", "2"]
-    for p in inputs:
-        cmd += ["-i", p]
+    cmd = ["ffmpeg", "-y", "-threads", FFMPEG_THREADS]
+    for p, offset in inputs:
+        cmd += ["-ss", f"{offset:.3f}", "-t", f"{dur:.3f}", "-i", p]
     cmd += [
         "-filter_complex", filter_complex,
-        "-map", "[v]", "-map", "[a]",
+        "-map", "[v]", "-map", "[a]", "-t", f"{dur:.3f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(video_crf),
         "-pix_fmt", "yuv420p", "-r", "30",
         "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
@@ -662,10 +684,31 @@ def process_session(payload: ProcessSessionPayload, background: BackgroundTasks,
         return {"status": "already_running", "meetingId": payload.meetingId, "room": payload.room,
                 "manifestKey": manifest_key}
 
+    # Un manifest laissé par un ancien essai raté ferait croire que la séance est prête : on l'efface.
+    # Il est réécrit à la toute fin de la nouvelle conversion.
+    try:
+        get_s3().delete_object(Bucket=S3_BUCKET_ENV, Key=manifest_key)
+    except Exception as e:
+        print(f"[PROCESS] suppression ancien manifest impossible : {e}", flush=True)
+
     background.add_task(_process_session_job, payload, manifest_key)
     return {"status": "accepted", "meetingId": payload.meetingId, "room": payload.room, "date": payload.date,
             "coachName": payload.coachName, "clienteName": payload.clienteName,
             "fileCount": payload.fileCount, "manifestKey": manifest_key}
+
+
+def send_alert(stage: str, room: Optional[str], error: str) -> None:
+    """Prévient n8n (qui envoie le mail) quand un travail de fond échoue. Silencieux si non configuré."""
+    print(f"[ALERTE] {stage} {room} : {error}", flush=True)
+    if not ALERT_WEBHOOK_URL:
+        return
+    body = json.dumps({"stage": stage, "room": room, "error": str(error)[-1500:]}).encode("utf-8")
+    req = urllib.request.Request(ALERT_WEBHOOK_URL, data=body, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=30).read()
+    except Exception as e:
+        print(f"[ALERTE] webhook injoignable : {e}", flush=True)
 
 
 def _process_session_job(payload: ProcessSessionPayload, manifest_key: str):
@@ -678,6 +721,7 @@ def _process_session_job(payload: ProcessSessionPayload, manifest_key: str):
               f"{result.get('uploadedProcessedCount')} fichiers convertis, {result.get('skippedCount')} ignorés", flush=True)
     except Exception as e:
         print(f"[PROCESS][ERREUR] {payload.room} : {e}", flush=True)
+        send_alert("conversion", payload.room, e)
     finally:
         with _PROCESS_IN_FLIGHT_LOCK:
             _PROCESS_IN_FLIGHT.discard(manifest_key)
@@ -762,7 +806,7 @@ def _process_session_impl(payload: ProcessSessionPayload):
                 # CORRECTION DÉFORMATION : scale + pad (proportions conservées),
                 # au lieu de l'ancien scale=1920:1080 qui étirait l'image.
                 run_ffmpeg([
-                    "ffmpeg", "-y", "-i", str(local_input),
+                    "ffmpeg", "-y", "-threads", FFMPEG_THREADS, "-i", str(local_input),
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                     "-c:a", "aac", "-b:a", "128k",
                     "-vf",
@@ -838,19 +882,36 @@ def build_final_video(payload: BuildFinalVideoPayload, background: BackgroundTas
     folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
     destination = ("dossier perso" if (payload.driveFolderId or "").strip()
                    else ("dossier de repli" if DRIVE_FALLBACK_FOLDER_ID else "S3 final/ (Drive non configuré)"))
-    background.add_task(_build_final_video_job, payload)
+    with _PROCESS_IN_FLIGHT_LOCK:
+        if manifest_key in _PROCESS_IN_FLIGHT:
+            raise HTTPException(status_code=409, detail="conversion still running for this session")
+        if manifest_key in _FINAL_IN_FLIGHT:
+            return {"status": "already_running", "meetingId": payload.meetingId, "room": payload.room}
+        _FINAL_IN_FLIGHT.add(manifest_key)
+    background.add_task(_build_final_video_job, payload, manifest_key)
     return {"status": "accepted", "meetingId": payload.meetingId, "room": payload.room,
             "finalName": f"{label}.mp4", "sessionType": payload.sessionType or "Test de niveau",
             "driveDestination": destination, "driveFolderId": folder_id or None,
             "airtableRecordId": payload.airtableRecordId}
 
 
-def _build_final_video_job(payload: BuildFinalVideoPayload):
+def _build_final_video_job(payload: BuildFinalVideoPayload, manifest_key: str = ""):
+    started = time.time()
     try:
         with HEAVY_JOB_LOCK:
-            _build_final_video_impl(payload)
+            print(f"[FINAL] début montage {payload.room} (threads ffmpeg={FFMPEG_THREADS})", flush=True)
+            result = _build_final_video_impl(payload)
+        print(f"[FINAL] fin {payload.room} en {round((time.time() - started) / 60)} min : "
+              f"{(result or {}).get('status')}", flush=True)
+        if (result or {}).get("status") == "finalized_s3_only":
+            send_alert("dépôt Drive", payload.room, "vidéo montée mais pas déposée sur Drive : copie dans S3 final/")
     except Exception as e:
-        print(f"[FINAL][ERREUR] {payload.room} : {e}", flush=True)
+        detail = getattr(e, "detail", None) or str(e)
+        print(f"[FINAL][ERREUR] {payload.room} : {detail}", flush=True)
+        send_alert("montage", payload.room, detail)
+    finally:
+        with _PROCESS_IN_FLIGHT_LOCK:
+            _FINAL_IN_FLIGHT.discard(manifest_key)
 
 
 def _build_final_video_impl(payload: BuildFinalVideoPayload):
@@ -938,6 +999,11 @@ def _build_final_video_impl(payload: BuildFinalVideoPayload):
             print(f"[FINAL] download track s3://{S3_BUCKET_ENV}/{key} -> {local_path}", flush=True)
             s3.download_file(S3_BUCKET_ENV, key, str(local_path))
             local_files_by_key[key] = local_path
+
+        skipped_tiny = [s for s in timeline if float(s["durationSeconds"]) < MIN_SEGMENT_SECONDS]
+        if skipped_tiny:
+            print(f"[FINAL] {len(skipped_tiny)} morceau(x) < {MIN_SEGMENT_SECONDS}s ignoré(s)", flush=True)
+            timeline = [s for s in timeline if float(s["durationSeconds"]) >= MIN_SEGMENT_SECONDS]
 
         rendered_segments = []
         for idx, seg in enumerate(timeline, start=1):
