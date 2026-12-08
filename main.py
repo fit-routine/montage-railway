@@ -128,6 +128,21 @@ class BuildFinalVideoPayload(BaseModel):
     airtableRecordId: Optional[str] = None   # ID de la ligne Séances à cocher « Seance dans le drive »
 
 
+class DeliverRecordingPayload(BaseModel):
+    """Enregistrement Daily « déjà monté » (un seul fichier, quelqu'un a cliqué Enregistrer dans Daily) :
+    on le dépose tel quel dans le Drive de la cliente, sans conversion ni montage."""
+    bucket: str
+    key: str
+    meetingId: Optional[str] = None
+    room: Optional[str] = None
+    date: Optional[str] = None
+    coachName: Optional[str] = None
+    clienteName: Optional[str] = None
+    sessionType: Optional[str] = None
+    driveFolderId: Optional[str] = None
+    airtableRecordId: Optional[str] = None
+
+
 # =========================
 # UTILS
 # =========================
@@ -644,6 +659,39 @@ def build_segment_command(seg, out_path, local_files_by_key, output_width, outpu
     return cmd
 
 
+
+
+def deliver_final_file(final_output: Path, final_output_name: str, payload) -> dict:
+    """Dépose la vidéo finie dans le Drive de la cliente (ou le dossier de repli), coche la fiche Airtable ;
+    en cas d'échec Drive : copie de secours dans S3 final/. Sert au montage ET aux enregistrements Daily déjà montés."""
+    s3 = get_s3()
+    # --- Dépôt Drive (dossier perso de la cliente, sinon dossier de repli) ---
+    folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
+    drive_result = None
+    if folder_id and rclone_drive_configured():
+        try:
+            drive_result = upload_to_drive(final_output, folder_id, final_output_name)
+            print(f"[DRIVE] OK -> {drive_result.get('url') or drive_result.get('id')}", flush=True)
+        except Exception as e:
+            print(f"[DRIVE][ERREUR] {e}", flush=True)
+    else:
+        print("[DRIVE] pas de dossier cible ou rclone non configuré, copie S3 uniquement", flush=True)
+
+    if drive_result:
+        try:
+            airtable_mark_in_drive(payload.airtableRecordId or "", drive_result.get("url", ""))
+        except Exception as e:
+            print(f"[AIRTABLE][ERREUR] {e}", flush=True)
+        return {"status": "finalized", "finalName": final_output_name, "drive": drive_result}
+
+    # --- Repli : copie S3 final/ (comme avant), à ranger à la main ou avec ranger_seances_test.sh ---
+    final_key = build_final_key(payload.date, payload.coachName, payload.clienteName, payload.sessionType)
+    print(f"[FINAL] repli : upload -> s3://{S3_BUCKET_ENV}/{final_key}", flush=True)
+    s3.upload_file(str(final_output), S3_BUCKET_ENV, final_key)
+    return {"status": "finalized_s3_only", "finalName": final_output_name,
+            "finalVideo": {"bucket": S3_BUCKET_ENV, "key": final_key, "sizeBytes": final_output.stat().st_size}}
+
+
 # =========================
 # ROUTES
 # =========================
@@ -895,6 +943,73 @@ def build_final_video(payload: BuildFinalVideoPayload, background: BackgroundTas
             "airtableRecordId": payload.airtableRecordId}
 
 
+@app.post("/deliver-recording", status_code=202)
+def deliver_recording(payload: DeliverRecordingPayload, background: BackgroundTasks, x_api_key: str = Header(default="")):
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="invalid api key")
+    try:
+        get_s3().head_object(Bucket=payload.bucket, Key=payload.key)
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"recording not found: {str(e)}")
+    job_key = f"deliver:{payload.bucket}/{payload.key}"
+    with _PROCESS_IN_FLIGHT_LOCK:
+        if job_key in _FINAL_IN_FLIGHT:
+            return {"status": "already_running", "room": payload.room}
+        _FINAL_IN_FLIGHT.add(job_key)
+    background.add_task(_deliver_recording_job, payload, job_key)
+    label = build_final_label(payload.date, payload.coachName, payload.clienteName, payload.sessionType)
+    return {"status": "accepted", "room": payload.room, "finalName": f"{label}.mp4",
+            "airtableRecordId": payload.airtableRecordId}
+
+
+def _deliver_recording_job(payload: DeliverRecordingPayload, job_key: str):
+    started = time.time()
+    try:
+        with HEAVY_JOB_LOCK:
+            result = _deliver_recording_impl(payload)
+        print(f"[DAILY] fin {payload.room} en {round(time.time() - started)} s : {result.get('status')}", flush=True)
+        if result.get("status") == "finalized_s3_only":
+            send_alert("dépôt Drive", payload.room, "enregistrement Daily pas déposé sur Drive : copie dans S3 final/")
+    except Exception as e:
+        print(f"[DAILY][ERREUR] {payload.room} : {e}", flush=True)
+        send_alert("enregistrement Daily", payload.room, e)
+    finally:
+        with _PROCESS_IN_FLIGHT_LOCK:
+            _FINAL_IN_FLIGHT.discard(job_key)
+
+
+def _deliver_recording_impl(payload: DeliverRecordingPayload) -> dict:
+    s3 = get_s3()
+    final_name = safe_filename(build_final_filename(payload.date, payload.coachName, payload.clienteName,
+                                                    payload.sessionType))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        source = tmp / "daily_recording"
+        print(f"[DAILY] download s3://{payload.bucket}/{payload.key}", flush=True)
+        s3.download_file(payload.bucket, payload.key, str(source))
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name",
+                                "-of", "default=noprint_wrappers=1:nokey=1", str(source)],
+                               capture_output=True, text=True)
+        fmt = (probe.stdout or "").strip()
+        print(f"[DAILY] format détecté : {fmt or 'inconnu'}", flush=True)
+        final_output = tmp / final_name
+        if "mp4" in fmt:
+            source.rename(final_output)            # déjà du MP4 : on dépose tel quel
+        elif "webm" in fmt or "matroska" in fmt:     # VP8/VP9/Opus : interdits en MP4 → réencodage direct
+            run_ffmpeg(["ffmpeg", "-y", "-threads", FFMPEG_THREADS, "-i", str(source),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(final_output)])
+        else:
+            try:                                    # autre conteneur : réemballage sans réencodage
+                run_ffmpeg(["ffmpeg", "-y", "-i", str(source), "-c", "copy", "-movflags", "+faststart",
+                            str(final_output)])
+            except Exception:                       # codecs incompatibles MP4 : réencodage
+                run_ffmpeg(["ffmpeg", "-y", "-threads", FFMPEG_THREADS, "-i", str(source),
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(final_output)])
+        return deliver_final_file(final_output, final_name, payload)
+
+
 def _build_final_video_job(payload: BuildFinalVideoPayload, manifest_key: str = ""):
     started = time.time()
     try:
@@ -1043,28 +1158,4 @@ def _build_final_video_impl(payload: BuildFinalVideoPayload):
         print(f"[FINAL] montage terminé : {final_output_name} ({final_output.stat().st_size} octets, "
               f"{round(total_duration)} s)", flush=True)
 
-        # --- Dépôt Drive (dossier perso de la cliente, sinon dossier de repli) ---
-        folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
-        drive_result = None
-        if folder_id and rclone_drive_configured():
-            try:
-                drive_result = upload_to_drive(final_output, folder_id, final_output_name)
-                print(f"[DRIVE] OK -> {drive_result.get('url') or drive_result.get('id')}", flush=True)
-            except Exception as e:
-                print(f"[DRIVE][ERREUR] {e}", flush=True)
-        else:
-            print("[DRIVE] pas de dossier cible ou rclone non configuré, copie S3 uniquement", flush=True)
-
-        if drive_result:
-            try:
-                airtable_mark_in_drive(payload.airtableRecordId or "", drive_result.get("url", ""))
-            except Exception as e:
-                print(f"[AIRTABLE][ERREUR] {e}", flush=True)
-            return {"status": "finalized", "finalName": final_output_name, "drive": drive_result}
-
-        # --- Repli : copie S3 final/ (comme avant), à ranger à la main ou avec ranger_seances_test.sh ---
-        final_key = build_final_key(payload.date, payload.coachName, payload.clienteName, payload.sessionType)
-        print(f"[FINAL] repli : upload -> s3://{S3_BUCKET_ENV}/{final_key}", flush=True)
-        s3.upload_file(str(final_output), S3_BUCKET_ENV, final_key)
-        return {"status": "finalized_s3_only", "finalName": final_output_name,
-                "finalVideo": {"bucket": S3_BUCKET_ENV, "key": final_key, "sizeBytes": final_output.stat().st_size}}
+        return deliver_final_file(final_output, final_output_name, payload)
