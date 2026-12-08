@@ -14,6 +14,7 @@ import shutil
 import zipfile
 import urllib.request
 import urllib.error
+import threading
 
 import boto3
 from fastapi import FastAPI, Header, HTTPException, BackgroundTasks
@@ -37,6 +38,13 @@ AIRTABLE_SEANCES_TABLE = os.environ.get("AIRTABLE_SEANCES_TABLE", "tbll15ehbzjCX
 RCLONE_DOWNLOAD_URL = "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
 RCLONE_DOWNLOAD_URL_FALLBACK = "https://beta.rclone.org/rclone-beta-latest-linux-amd64.zip"
 # Mieux : installer rclone au build via RAILPACK_DEPLOY_APT_PACKAGES="ffmpeg rclone" (alors aucun téléchargement).
+
+# Un seul gros travail ffmpeg à la fois (conversion OU montage) : deux séances lourdes en parallèle
+# saturent la mémoire / le disque du conteneur Railway. Les suivantes attendent leur tour.
+HEAVY_JOB_LOCK = threading.Lock()
+# Séances dont la conversion est déjà en file ou en cours (évite les doublons quand n8n relance l'appel).
+_PROCESS_IN_FLIGHT = set()
+_PROCESS_IN_FLIGHT_LOCK = threading.Lock()
 
 MIN_VIDEO_BYTES = 50000
 MIN_AUDIO_BYTES = 10000
@@ -635,11 +643,47 @@ def health():
             "fallbackFolder": bool(DRIVE_FALLBACK_FOLDER_ID)}
 
 
-@app.post("/process-session")
-def process_session(payload: ProcessSessionPayload, x_api_key: str = Header(default="")):
+@app.post("/process-session", status_code=202)
+def process_session(payload: ProcessSessionPayload, background: BackgroundTasks, x_api_key: str = Header(default="")):
+    """Lance la conversion EN TÂCHE DE FOND et répond tout de suite.
+    Avant (08/12/2026) : la conversion se faisait pendant l'appel ; sur une grosse séance (~2 Go de webm)
+    le proxy Railway coupait à 5 min → 502 côté n8n, et la relance n8n lançait une 2e conversion en parallèle.
+    n8n n'utilise pas cette réponse : il surveille S3 processed/ toutes les 15 min (manifest + mp4/mp3)."""
     if x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="invalid api key")
 
+    manifest_key = build_manifest_key(payload.date, payload.coachName, payload.clienteName)
+    with _PROCESS_IN_FLIGHT_LOCK:
+        already = manifest_key in _PROCESS_IN_FLIGHT
+        if not already:
+            _PROCESS_IN_FLIGHT.add(manifest_key)
+    if already:
+        print(f"[PROCESS] déjà en file ou en cours, appel ignoré : {manifest_key}", flush=True)
+        return {"status": "already_running", "meetingId": payload.meetingId, "room": payload.room,
+                "manifestKey": manifest_key}
+
+    background.add_task(_process_session_job, payload, manifest_key)
+    return {"status": "accepted", "meetingId": payload.meetingId, "room": payload.room, "date": payload.date,
+            "coachName": payload.coachName, "clienteName": payload.clienteName,
+            "fileCount": payload.fileCount, "manifestKey": manifest_key}
+
+
+def _process_session_job(payload: ProcessSessionPayload, manifest_key: str):
+    started = time.time()
+    try:
+        with HEAVY_JOB_LOCK:
+            print(f"[PROCESS] début conversion {payload.room} ({manifest_key})", flush=True)
+            result = _process_session_impl(payload)
+        print(f"[PROCESS] terminé {payload.room} en {round(time.time() - started)} s : "
+              f"{result.get('uploadedProcessedCount')} fichiers convertis, {result.get('skippedCount')} ignorés", flush=True)
+    except Exception as e:
+        print(f"[PROCESS][ERREUR] {payload.room} : {e}", flush=True)
+    finally:
+        with _PROCESS_IN_FLIGHT_LOCK:
+            _PROCESS_IN_FLIGHT.discard(manifest_key)
+
+
+def _process_session_impl(payload: ProcessSessionPayload):
     s3 = get_s3()
 
     downloaded_files = []
@@ -803,7 +847,8 @@ def build_final_video(payload: BuildFinalVideoPayload, background: BackgroundTas
 
 def _build_final_video_job(payload: BuildFinalVideoPayload):
     try:
-        _build_final_video_impl(payload)
+        with HEAVY_JOB_LOCK:
+            _build_final_video_impl(payload)
     except Exception as e:
         print(f"[FINAL][ERREUR] {payload.room} : {e}", flush=True)
 
