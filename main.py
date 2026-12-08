@@ -832,7 +832,11 @@ def _process_session_impl(payload: ProcessSessionPayload):
 
                 run_ffmpeg([
                     "ffmpeg", "-y", "-i", str(local_input),
-                    "-vn", "-acodec", "libmp3lame", "-q:a", "4",
+                    # aresample=async=1 : quand la cliente se déconnecte puis revient, le fichier audio Daily
+                    # contient un TROU dans ses horodatages. Sans ce filtre, ffmpeg recolle les morceaux et
+                    # tout l'audio après la coupure arrive trop tôt (décalage voix/image). Avec : le trou est
+                    # rempli de silence, l'audio reste calé sur la vidéo (qui, elle, garde le trou via fps=30).
+                    "-vn", "-af", "aresample=async=1:first_pts=0", "-acodec", "libmp3lame", "-q:a", "4",
                     str(local_output)
                 ])
 
