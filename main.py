@@ -138,7 +138,8 @@ class BuildSportExtractPayload(BaseModel):
     """Extrait « séance sport » à partir d'une vidéo finale DÉJÀ déposée sur Drive, avec des timecodes donnés à la main
     (rattrapage quand les boutons / les phrases ont manqué)."""
     driveFolderId: str                      # dossier Drive contenant la vidéo finale (= dossier perso de la cliente)
-    sourceFileName: str                     # ex. « Seance BILAN de Monique avec Nico du 30 novembre 2026.mp4 »
+    sourceFileName: Optional[str] = None    # ex. « Seance BILAN de Monique avec Nico du 30 novembre 2026.mp4 »
+    driveFileId: Optional[str] = None       # ou l'ID Drive du fichier (lien « Vidéo séance (Drive) » d'Airtable)
     startSec: float                         # position dans la vidéo finale, en secondes
     endSec: Optional[float] = None          # None = jusqu'à la fin
     date: str                               # YYYY-MM-DD (date de la séance, pour le nom du fichier)
@@ -1160,6 +1161,19 @@ def build_final_video(payload: BuildFinalVideoPayload, background: BackgroundTas
             "airtableRecordId": payload.airtableRecordId}
 
 
+def drive_file_name_by_id(folder_id: str, file_id: str) -> str:
+    """Retrouve le nom d'un fichier du dossier Drive folder_id à partir de son ID (lsjson expose « ID »)."""
+    rclone = get_rclone()
+    r = subprocess.run([rclone, "--drive-root-folder-id", folder_id, "lsjson", "--files-only", f"{RCLONE_REMOTE}:"],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError(f"rclone lsjson a échoué: {r.stderr[-500:]}")
+    for e in json.loads(r.stdout or "[]"):
+        if e.get("ID") == file_id:
+            return e["Name"]
+    raise RuntimeError(f"fichier Drive {file_id} introuvable dans le dossier {folder_id}")
+
+
 def download_from_drive(folder_id: str, file_name: str, local_path: Path) -> None:
     """Télécharge « file_name » depuis le dossier Drive folder_id (même mécanique que upload_to_drive, en sens inverse)."""
     rclone = get_rclone()
@@ -1177,8 +1191,13 @@ _SPORT_IN_FLIGHT: set = set()
 def _build_sport_extract_job(payload: BuildSportExtractPayload, out_name: str) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="sport-"))
     try:
-        src = tmp / safe_filename(payload.sourceFileName)
-        download_from_drive(payload.driveFolderId, payload.sourceFileName, src)
+        file_name = payload.sourceFileName or ""
+        if not file_name:
+            if not payload.driveFileId:
+                raise RuntimeError("sourceFileName ou driveFileId requis")
+            file_name = drive_file_name_by_id(payload.driveFolderId, payload.driveFileId)
+        src = tmp / safe_filename(file_name)
+        download_from_drive(payload.driveFolderId, file_name, src)
         total = ffprobe_duration_seconds(str(src))
         end_s = payload.endSec if (payload.endSec is not None and payload.endSec > payload.startSec) else None
         if payload.startSec >= total:
@@ -1195,7 +1214,7 @@ def _build_sport_extract_job(payload: BuildSportExtractPayload, out_name: str) -
         airtable_set_sport_video(payload.airtableRecordId or "", url, payload.source)
     except Exception as e:
         print(f"[SPORT][ERREUR] {e}", flush=True)
-        send_alert("extrait séance sport (manuel)", payload.sourceFileName, str(e))
+        send_alert("extrait séance sport (manuel)", payload.sourceFileName or payload.driveFileId, str(e))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         with _PROCESS_IN_FLIGHT_LOCK:
