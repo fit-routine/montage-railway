@@ -782,8 +782,31 @@ def abs_ms_for_timeline_offset(timeline: list, offset_s: float) -> Optional[int]
     return None
 
 
+def fetch_raw_daily_track(s3, room: str, track: dict, tmp: Path) -> Path:
+    """Repli quand la piste convertie processed/ a été nettoyée : retrouve l'enregistrement brut Daily
+    (fit-routine/<room>/<start>-<participantId>-cam-video|audio-<ts>) et le rend utilisable (audio → mp3)."""
+    prefix = f"fit-routine/{room}/"
+    kind = "cam-video" if track["type"] == "video" else "cam-audio"
+    needle = f"-{track.get('participantId') or ''}-{kind}-"
+    resp = s3.list_objects_v2(Bucket=S3_BUCKET_ENV, Prefix=prefix)
+    cands = [o["Key"] for o in resp.get("Contents", []) if track.get("participantId") and needle in o["Key"]]
+    if not cands:
+        raise RuntimeError(f"piste convertie absente et aucun enregistrement brut {kind} pour le participant "
+                           f"{track.get('participantId')} sous {prefix}")
+    key = sorted(cands)[0]
+    raw = tmp / ("raw_" + safe_filename(key.split("/")[-1]) + (".webm" if kind == "cam-video" else ".weba"))
+    print(f"[SPORT] repli brut : download s3://{S3_BUCKET_ENV}/{key}", flush=True)
+    s3.download_file(S3_BUCKET_ENV, key, str(raw))
+    if kind == "cam-audio":
+        mp3 = raw.with_suffix(".mp3")
+        run_ffmpeg(["ffmpeg", "-y", "-i", str(raw), "-vn", "-af", "aresample=async=1:first_pts=0",
+                    "-acodec", "libmp3lame", "-q:a", "4", str(mp3)])
+        return mp3
+    return raw
+
+
 def render_coach_only_extract(start_abs: int, end_abs: Optional[int], coach_videos: list, coach_audios: list,
-                              local_files_by_key: dict, tmp: Path, s3, out_path: Path) -> float:
+                              local_files_by_key: dict, tmp: Path, s3, out_path: Path, room: str = "") -> float:
     """Rend l'extrait « séance sport » avec UNIQUEMENT la caméra et le micro du coach, plein écran,
     entre deux instants absolus (ms Unix). Traverse les reconnexions du coach (un morceau par piste vidéo).
     Renvoie la durée rendue (s)."""
@@ -798,7 +821,13 @@ def render_coach_only_extract(start_abs: int, end_abs: Optional[int], coach_vide
         if path is None:
             path = tmp / safe_filename(track["storedFinalName"])
             print(f"[SPORT] download s3://{S3_BUCKET_ENV}/{track['key']}", flush=True)
-            s3.download_file(S3_BUCKET_ENV, track["key"], str(path))
+            try:
+                s3.download_file(S3_BUCKET_ENV, track["key"], str(path))
+            except Exception as e:
+                if "404" not in str(e) and "Not Found" not in str(e):
+                    raise
+                print(f"[SPORT] piste convertie absente ({track['key']}) → enregistrement brut Daily", flush=True)
+                path = fetch_raw_daily_track(s3, room, track, tmp)
             local_files_by_key[track["key"]] = path
         return path
 
@@ -821,7 +850,9 @@ def render_coach_only_extract(start_abs: int, end_abs: Optional[int], coach_vide
         else:
             cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
         cmd += ["-map", "0:v:0", "-map", "1:a:0",
-                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30,format=yuv420p",
+                # même cadrage que les pistes converties (1080p, proportions conservées, bandes noires)
+                "-vf", "fps=30,scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,"
+                       "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                 "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-shortest", "-movflags", "+faststart", str(piece)]
         print(f"[SPORT][PIECE {idx}] {round(dur)} s depuis {cv['storedFinalName']} (audio {'coach' if best else 'silence'})", flush=True)
@@ -970,7 +1001,8 @@ def produce_sport_extract(payload, final_output: Path, timeline: list, tracks: l
     start_s, end_s = timeline_offset_for_abs_ms(timeline, start_abs), timeline_offset_for_abs_ms(timeline, end_abs)
     print(f"[SPORT] extrait {source} (caméra coach seule) : {round(start_s or 0)} s → {round(end_s) if end_s else 'fin'} s "
           f"de la vidéo montée → {out_name}", flush=True)
-    rendered = render_coach_only_extract(start_abs, end_abs, coach_videos, coach_audios, local_files_by_key, tmp, s3, out_path)
+    rendered = render_coach_only_extract(start_abs, end_abs, coach_videos, coach_audios, local_files_by_key, tmp, s3, out_path,
+                                         room=payload.room or "")
     start_s, end_s = start_s or 0.0, start_s and (start_s + rendered)
     if not out_path.exists() or out_path.stat().st_size == 0:
         return {"status": "error", "reason": "extrait vide après ffmpeg"}
@@ -1267,7 +1299,7 @@ def load_session_tracks(date_value, coach_name, cliente_name, tmp: Path, s3):
     pick = lambda role, typ: [t for t in tracks if t["role"] == role and t["type"] == typ]
     timeline = build_timeline(pick("cliente", "video"), pick("cliente", "audio"), pick("coach", "video"), pick("coach", "audio"), 3600.0)
     timeline = [s for s in timeline if float(s["durationSeconds"]) >= MIN_SEGMENT_SECONDS]
-    return tracks, timeline
+    return tracks, timeline, manifest
 
 
 _SPORT_IN_FLIGHT: set = set()
@@ -1277,7 +1309,7 @@ def _build_sport_extract_job(payload: BuildSportExtractPayload, out_name: str) -
     tmp = Path(tempfile.mkdtemp(prefix="sport-"))
     try:
         s3 = get_s3()
-        tracks, timeline = load_session_tracks(payload.date, payload.coachName, payload.clienteName, tmp, s3)
+        tracks, timeline, manifest = load_session_tracks(payload.date, payload.coachName, payload.clienteName, tmp, s3)
         if not timeline:
             raise RuntimeError("timeline vide (manifest sans co-présence coach + cliente)")
         start_abs = abs_ms_for_timeline_offset(timeline, payload.startSec)
@@ -1288,7 +1320,8 @@ def _build_sport_extract_job(payload: BuildSportExtractPayload, out_name: str) -
         coach_audios = [t for t in tracks if t["role"] == "coach" and t["type"] == "audio"]
         out_path = tmp / out_name
         print(f"[SPORT] extrait manuel (caméra coach seule) : {payload.startSec} s → {payload.endSec or 'fin'} s → {out_name}", flush=True)
-        rendered = render_coach_only_extract(start_abs, end_abs, coach_videos, coach_audios, {}, tmp, s3, out_path)
+        rendered = render_coach_only_extract(start_abs, end_abs, coach_videos, coach_audios, {}, tmp, s3, out_path,
+                                             room=manifest.get("room") or "")
         folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
         if not (folder_id and rclone_drive_configured()):
             raise RuntimeError("pas de dossier Drive cible / rclone non configuré")
