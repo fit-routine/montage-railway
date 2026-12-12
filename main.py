@@ -140,8 +140,9 @@ class BuildSportExtractPayload(BaseModel):
     date: str                               # YYYY-MM-DD (date de la séance, retrouve le manifest processed/)
     coachName: str = "Nico"
     clienteName: str = "Cliente"
-    startSec: float                         # position dans la vidéo finale montée, en secondes
+    startSec: Optional[float] = None        # position dans la vidéo finale montée, en secondes
     endSec: Optional[float] = None          # None = jusqu'à la fin de la caméra coach
+    segments: Optional[list] = None         # ou plusieurs intervalles [[startSec, endSec|null], …] collés bout à bout
     driveFolderId: Optional[str] = None     # dossier Drive perso de la cliente (sinon dossier de repli)
     airtableRecordId: Optional[str] = None
     source: str = "manuel"                  # valeur écrite dans « Marqueur séance sport »
@@ -806,15 +807,19 @@ def fetch_raw_daily_track(s3, room: str, track: dict, tmp: Path) -> Path:
 
 
 def render_coach_only_extract(start_abs: int, end_abs: Optional[int], coach_videos: list, coach_audios: list,
-                              local_files_by_key: dict, tmp: Path, s3, out_path: Path, room: str = "") -> float:
+                              local_files_by_key: dict, tmp: Path, s3, out_path: Path, room: str = "",
+                              windows: Optional[list] = None) -> float:
     """Rend l'extrait « séance sport » avec UNIQUEMENT la caméra et le micro du coach, plein écran,
-    entre deux instants absolus (ms Unix). Traverse les reconnexions du coach (un morceau par piste vidéo).
-    Renvoie la durée rendue (s)."""
+    entre deux instants absolus (ms Unix) — ou sur plusieurs fenêtres `windows=[(start_abs, end_abs|None), …]`
+    collées bout à bout (les blancs entre deux fenêtres sont coupés). Traverse les reconnexions du coach
+    (un morceau par piste vidéo et par fenêtre). Renvoie la durée rendue (s)."""
     coach_videos = sorted(coach_videos, key=lambda t: t["startMs"])
     if not coach_videos:
         raise RuntimeError("aucune piste vidéo coach")
-    if end_abs is None or end_abs <= start_abs:
-        end_abs = max(t["endMs"] for t in coach_videos)
+    coach_end = max(t["endMs"] for t in coach_videos)
+    if not windows:
+        windows = [(start_abs, end_abs)]
+    windows = [(int(a), int(b) if (b is not None and b > a) else coach_end) for a, b in windows]
 
     def local(track):
         path = local_files_by_key.get(track["key"])
@@ -831,9 +836,10 @@ def render_coach_only_extract(start_abs: int, end_abs: Optional[int], coach_vide
             local_files_by_key[track["key"]] = path
         return path
 
-    pieces, total = [], 0.0
-    for idx, cv in enumerate(coach_videos, start=1):
-        a, b = max(start_abs, cv["startMs"]), min(end_abs, cv["endMs"])
+    pieces, total, idx = [], 0.0, 0
+    for (w_start, w_end), cv in [(w, cv) for w in windows for cv in coach_videos]:
+        idx += 1
+        a, b = max(w_start, cv["startMs"]), min(w_end, cv["endMs"])
         if b - a < 2000:
             continue
         dur = (b - a) / 1000.0
@@ -1312,16 +1318,24 @@ def _build_sport_extract_job(payload: BuildSportExtractPayload, out_name: str) -
         tracks, timeline, manifest = load_session_tracks(payload.date, payload.coachName, payload.clienteName, tmp, s3)
         if not timeline:
             raise RuntimeError("timeline vide (manifest sans co-présence coach + cliente)")
-        start_abs = abs_ms_for_timeline_offset(timeline, payload.startSec)
-        if start_abs is None:
-            raise RuntimeError(f"startSec {payload.startSec} au-delà de la vidéo montée ({round(sum(float(x['durationSeconds']) for x in timeline))} s)")
-        end_abs = abs_ms_for_timeline_offset(timeline, payload.endSec) if (payload.endSec and payload.endSec > payload.startSec) else None
+        segs = payload.segments or [[payload.startSec, payload.endSec]]
+        total_s = round(sum(float(x["durationSeconds"]) for x in timeline))
+        windows = []
+        for seg in segs:
+            st, en = (list(seg) + [None, None])[:2]
+            if st is None:
+                raise RuntimeError("segment sans début")
+            a = abs_ms_for_timeline_offset(timeline, float(st))
+            if a is None:
+                raise RuntimeError(f"startSec {st} au-delà de la vidéo montée ({total_s} s)")
+            b = abs_ms_for_timeline_offset(timeline, float(en)) if (en is not None and float(en) > float(st)) else None
+            windows.append((a, b))
         coach_videos = [t for t in tracks if t["role"] == "coach" and t["type"] == "video"]
         coach_audios = [t for t in tracks if t["role"] == "coach" and t["type"] == "audio"]
         out_path = tmp / out_name
-        print(f"[SPORT] extrait manuel (caméra coach seule) : {payload.startSec} s → {payload.endSec or 'fin'} s → {out_name}", flush=True)
-        rendered = render_coach_only_extract(start_abs, end_abs, coach_videos, coach_audios, {}, tmp, s3, out_path,
-                                             room=manifest.get("room") or "")
+        print(f"[SPORT] extrait manuel (caméra coach seule) : {segs} → {out_name}", flush=True)
+        rendered = render_coach_only_extract(windows[0][0], windows[0][1], coach_videos, coach_audios, {}, tmp, s3, out_path,
+                                             room=manifest.get("room") or "", windows=windows)
         folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
         if not (folder_id and rclone_drive_configured()):
             raise RuntimeError("pas de dossier Drive cible / rclone non configuré")
@@ -1362,8 +1376,11 @@ def build_sport_extract(payload: BuildSportExtractPayload, background: Backgroun
             return {"status": "already_running", "fileName": out_name}
         _SPORT_IN_FLIGHT.add(out_name)
     background.add_task(_build_sport_extract_job, payload, out_name)
+    if payload.startSec is None and not payload.segments:
+        raise HTTPException(status_code=422, detail="startSec ou segments requis")
     return {"status": "accepted", "fileName": out_name, "driveFolderId": payload.driveFolderId or DRIVE_FALLBACK_FOLDER_ID,
-            "startSec": payload.startSec, "endSec": payload.endSec, "airtableRecordId": payload.airtableRecordId,
+            "startSec": payload.startSec, "endSec": payload.endSec, "segments": payload.segments,
+            "airtableRecordId": payload.airtableRecordId,
             "rendu": "caméra coach seule, plein écran"}
 
 
