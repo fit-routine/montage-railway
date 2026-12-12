@@ -134,6 +134,20 @@ class BuildFinalVideoPayload(BaseModel):
     sportExtract: Optional[bool] = None      # forcer / interdire l'extrait (défaut : oui si sessionType commence par Bilan)
 
 
+class BuildSportExtractPayload(BaseModel):
+    """Extrait « séance sport » à partir d'une vidéo finale DÉJÀ déposée sur Drive, avec des timecodes donnés à la main
+    (rattrapage quand les boutons / les phrases ont manqué)."""
+    driveFolderId: str                      # dossier Drive contenant la vidéo finale (= dossier perso de la cliente)
+    sourceFileName: str                     # ex. « Seance BILAN de Monique avec Nico du 30 novembre 2026.mp4 »
+    startSec: float                         # position dans la vidéo finale, en secondes
+    endSec: Optional[float] = None          # None = jusqu'à la fin
+    date: str                               # YYYY-MM-DD (date de la séance, pour le nom du fichier)
+    coachName: str = "Nico"
+    clienteName: str = "Cliente"
+    airtableRecordId: Optional[str] = None
+    source: str = "manuel"                  # valeur écrite dans « Marqueur séance sport »
+
+
 class DeliverRecordingPayload(BaseModel):
     """Enregistrement Daily « déjà monté » (un seul fichier, quelqu'un a cliqué Enregistrer dans Daily) :
     on le dépose tel quel dans le Drive de la cliente, sans conversion ni montage."""
@@ -1144,6 +1158,66 @@ def build_final_video(payload: BuildFinalVideoPayload, background: BackgroundTas
             "finalName": f"{label}.mp4", "sessionType": payload.sessionType or "Test de niveau",
             "driveDestination": destination, "driveFolderId": folder_id or None,
             "airtableRecordId": payload.airtableRecordId}
+
+
+def download_from_drive(folder_id: str, file_name: str, local_path: Path) -> None:
+    """Télécharge « file_name » depuis le dossier Drive folder_id (même mécanique que upload_to_drive, en sens inverse)."""
+    rclone = get_rclone()
+    base = [rclone, "--drive-root-folder-id", folder_id, "--retries", "5", "--low-level-retries", "20"]
+    print(f"[DRIVE] download « {file_name} » depuis dossier {folder_id}", flush=True)
+    r = subprocess.run(base + ["copyto", f"{RCLONE_REMOTE}:{file_name}", str(local_path)],
+                       capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0 or not local_path.exists() or local_path.stat().st_size == 0:
+        raise RuntimeError(f"rclone copyto (download) a échoué ({r.returncode}): {r.stderr[-800:]}")
+
+
+_SPORT_IN_FLIGHT: set = set()
+
+
+def _build_sport_extract_job(payload: BuildSportExtractPayload, out_name: str) -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="sport-"))
+    try:
+        src = tmp / safe_filename(payload.sourceFileName)
+        download_from_drive(payload.driveFolderId, payload.sourceFileName, src)
+        total = ffprobe_duration_seconds(str(src))
+        end_s = payload.endSec if (payload.endSec is not None and payload.endSec > payload.startSec) else None
+        if payload.startSec >= total:
+            raise RuntimeError(f"startSec {payload.startSec} ≥ durée de la vidéo {round(total)} s")
+        out_path = tmp / out_name
+        print(f"[SPORT] extrait manuel : {round(payload.startSec)} s → {round(end_s) if end_s else 'fin'} s "
+              f"(vidéo {round(total)} s) → {out_name}", flush=True)
+        extract_sport_video(src, payload.startSec, end_s, out_path)
+        if not out_path.exists() or out_path.stat().st_size == 0:
+            raise RuntimeError("extrait vide après ffmpeg")
+        res = upload_to_drive(out_path, payload.driveFolderId, out_name)
+        url = res.get("url") or ""
+        print(f"[SPORT][DRIVE] OK -> {url or res.get('id')} ({round(ffprobe_duration_seconds(str(out_path)))} s)", flush=True)
+        airtable_set_sport_video(payload.airtableRecordId or "", url, payload.source)
+    except Exception as e:
+        print(f"[SPORT][ERREUR] {e}", flush=True)
+        send_alert("extrait séance sport (manuel)", payload.sourceFileName, str(e))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        with _PROCESS_IN_FLIGHT_LOCK:
+            _SPORT_IN_FLIGHT.discard(out_name)
+
+
+@app.post("/build-sport-extract", status_code=202)
+def build_sport_extract(payload: BuildSportExtractPayload, background: BackgroundTasks, x_api_key: str = Header(default="")):
+    """Découpe l'extrait « Entrainement BILAN de … » dans une vidéo finale déjà sur Drive, avec des timecodes donnés
+    à la main. Tâche de fond ; dépôt dans le même dossier Drive ; URL écrite dans Airtable."""
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="invalid api key")
+    if not rclone_drive_configured():
+        raise HTTPException(status_code=503, detail="rclone Drive non configuré")
+    out_name = build_sport_filename(payload.date, payload.coachName, payload.clienteName)
+    with _PROCESS_IN_FLIGHT_LOCK:
+        if out_name in _SPORT_IN_FLIGHT:
+            return {"status": "already_running", "fileName": out_name}
+        _SPORT_IN_FLIGHT.add(out_name)
+    background.add_task(_build_sport_extract_job, payload, out_name)
+    return {"status": "accepted", "fileName": out_name, "driveFolderId": payload.driveFolderId,
+            "startSec": payload.startSec, "endSec": payload.endSec, "airtableRecordId": payload.airtableRecordId}
 
 
 @app.post("/deliver-recording", status_code=202)
