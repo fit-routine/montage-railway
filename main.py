@@ -1,6 +1,7 @@
 import os
 import re
 import json
+from datetime import datetime, timezone
 import math
 import tempfile
 import subprocess
@@ -126,6 +127,11 @@ class BuildFinalVideoPayload(BaseModel):
     sessionType: Optional[str] = None        # "Test de niveau" | "Bilan S12" | "Bilan trimestriel"
     driveFolderId: Optional[str] = None      # ID du dossier Drive perso de la cliente (CRM « Lien GDRIVE perso »)
     airtableRecordId: Optional[str] = None   # ID de la ligne Séances à cocher « Seance dans le drive »
+
+    # Extrait « séance sport » d'un bilan (12/12/2026) — tous optionnels :
+    sportStartIso: Optional[str] = None      # Airtable « Début séance sport » (bouton), ISO 8601
+    sportEndIso: Optional[str] = None        # Airtable « Fin séance sport » (bouton), ISO 8601
+    sportExtract: Optional[bool] = None      # forcer / interdire l'extrait (défaut : oui si sessionType commence par Bilan)
 
 
 class DeliverRecordingPayload(BaseModel):
@@ -693,6 +699,199 @@ def deliver_final_file(final_output: Path, final_output_name: str, payload) -> d
 
 
 # =========================
+# EXTRAIT « SÉANCE SPORT » D'UN BILAN (12/12/2026)
+# =========================
+# Un bilan contient une séance de sport faite par Nicolas que l'on veut aussi en vidéo séparée.
+# Ordre des sources pour le point de coupe :
+#   1. boutons (Airtable « Début séance sport » / « Fin séance sport », envoyés par n8n en ISO) ;
+#   2. phrases dites par le coach, retrouvées par transcription de SA piste audio (Whisper, CPU) :
+#        début : « début de ton record du monde »   fin : « félicitations, je suis extrêmement fier de toi »
+#   3. rien → pas d'extrait, le mail n8n le dira.
+SPORT_START_PHRASES = ["debut de ton record du monde", "debut de ton record"]
+SPORT_END_PHRASES = ["felicitations je suis extremement fier de toi", "je suis extremement fier de toi",
+                     "extremement fier de toi"]
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")      # tiny/base/small : small = bon compromis FR sur CPU
+SPORT_MIN_SECONDS = 180                                       # en dessous, on considère le marqueur faux
+
+
+def build_sport_filename(date_value, coach_name, cliente_name) -> str:
+    coach_first = extract_first_name(coach_name, "coach")
+    cliente_first = extract_first_name(cliente_name, "cliente")
+    date_fr = format_date_fr(date_value)
+    return safe_filename(strip_accents(f"Entrainement BILAN de {cliente_first} avec {coach_first} du {date_fr}") + ".mp4")
+
+
+def _norm_text(s: str) -> str:
+    s = strip_accents(s or "").lower()
+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _iso_to_ms(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+    try:
+        v = value.strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(v)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except Exception as e:
+        print(f"[SPORT] date de marqueur illisible « {value} » : {e}", flush=True)
+        return None
+
+
+def timeline_offset_for_abs_ms(timeline: list, abs_ms: int) -> Optional[float]:
+    """Convertit un instant absolu (ms Unix, comme streamStartMs) en position (s) dans la vidéo montée.
+    La vidéo montée = concaténation des segments [startMs, endMs] ; les trous entre segments n'y existent pas."""
+    pos = 0.0
+    for seg in timeline:
+        a, b = int(seg["startMs"]), int(seg["endMs"])
+        if abs_ms < a:
+            return pos                      # tombe dans un trou → on prend le début du segment suivant
+        if a <= abs_ms <= b:
+            return pos + (abs_ms - a) / 1000.0
+        pos += float(seg["durationSeconds"])
+    return None                             # après la fin
+
+
+def transcribe_coach_audio(audio_paths: list) -> list:
+    """Transcrit les pistes audio du coach (MP3 processed/). Retourne [{start, end, text, fileStartMs}]
+    en s relatives à chaque fichier. Import paresseux : faster-whisper n'est chargé que si besoin."""
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as e:
+        print(f"[SPORT] faster-whisper indisponible : {e}", flush=True)
+        return []
+    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    out = []
+    for path, file_start_ms in audio_paths:
+        print(f"[SPORT] transcription {Path(path).name} (modèle {WHISPER_MODEL})", flush=True)
+        segments, _ = model.transcribe(str(path), language="fr", vad_filter=True, beam_size=1)
+        for s in segments:
+            out.append({"start": float(s.start), "end": float(s.end), "text": s.text, "fileStartMs": file_start_ms})
+    return out
+
+
+def find_phrase_abs_ms(transcript: list, phrases: list, pick: str) -> Optional[int]:
+    """Cherche une des phrases (normalisées) dans la transcription ; renvoie l'instant absolu (ms).
+    pick='first' → premier match (début), pick='last' → dernier match (fin)."""
+    hits = []
+    window = ""
+    buf = []
+    for seg in transcript:
+        buf.append(seg)
+        buf = buf[-3:]                                   # fenêtre glissante de 3 segments (phrase coupée en deux)
+        window = _norm_text(" ".join(x["text"] for x in buf))
+        for ph in phrases:
+            if ph in window:
+                hit = buf[0] if ph in _norm_text(buf[0]["text"]) else seg
+                abs_ms = int(hit["fileStartMs"] + hit["start"] * 1000)
+                hits.append(abs_ms)
+                break
+    if not hits:
+        return None
+    return hits[0] if pick == "first" else hits[-1]
+
+
+def extract_sport_video(final_output: Path, start_s: float, end_s: Optional[float], out_path: Path) -> None:
+    cmd = ["ffmpeg", "-y", "-ss", f"{max(0.0, start_s):.3f}"]
+    if end_s is not None and end_s > start_s:
+        cmd += ["-to", f"{end_s:.3f}"]
+    # -ss avant -i + copy : coupe sur l'image clé précédente (≤ 2 s d'avance), pas de réencodage → quelques secondes
+    cmd += ["-i", str(final_output), "-c", "copy", "-movflags", "+faststart", str(out_path)]
+    run_ffmpeg(cmd)
+
+
+def airtable_set_sport_video(record_id: str, video_url: str, source: str) -> None:
+    if not (AIRTABLE_TOKEN and record_id and video_url):
+        return
+    fields = {"Vidéo séance sport (Drive)": video_url, "Marqueur séance sport": source}
+    url = f"https://api.airtable.com/v0/{AIRTABLE_SEANCES_BASE}/{AIRTABLE_SEANCES_TABLE}/{record_id}"
+    for attempt in (fields, {"Vidéo séance sport (Drive)": video_url}):
+        req = urllib.request.Request(url, data=json.dumps({"fields": attempt}).encode("utf-8"), method="PATCH",
+                                     headers={"Authorization": f"Bearer {AIRTABLE_TOKEN}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                print(f"[SPORT][AIRTABLE] ligne {record_id} : URL extrait écrite (HTTP {r.status})", flush=True)
+                return
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "ignore")[:300]
+            if "UNKNOWN_FIELD_NAME" in detail and attempt is fields:
+                continue                                  # champ « Marqueur » pas créé : on réessaie sans
+            print(f"[SPORT][AIRTABLE][ERREUR] {e.code}: {detail}", flush=True)
+            return
+
+
+def produce_sport_extract(payload, final_output: Path, timeline: list, tracks: list, local_files_by_key: dict,
+                          tmp: Path, s3) -> dict:
+    """Produit et dépose l'extrait « séance sport ». Ne lève jamais : renvoie un dict {status, ...} pour le mail."""
+    wants = payload.sportExtract if payload.sportExtract is not None else is_bilan(payload.sessionType)
+    if not wants:
+        return {"status": "skipped", "reason": "pas un bilan"}
+
+    source = None
+    start_abs = _iso_to_ms(payload.sportStartIso)
+    end_abs = _iso_to_ms(payload.sportEndIso)
+    if start_abs:
+        source = "bouton"
+    else:
+        # Repli : transcription de la piste audio du coach
+        coach_audio = []
+        for t in tracks:
+            if t["role"] == "coach" and t["type"] == "audio":
+                local = local_files_by_key.get(t["key"])
+                if local is None:
+                    local = tmp / safe_filename(t["storedFinalName"])
+                    s3.download_file(S3_BUCKET_ENV, t["key"], str(local))
+                coach_audio.append((local, int(t["startMs"])))
+        coach_audio.sort(key=lambda x: x[1])
+        if not coach_audio:
+            return {"status": "none", "reason": "aucun marqueur bouton et pas de piste audio coach"}
+        transcript = transcribe_coach_audio(coach_audio)
+        if not transcript:
+            return {"status": "none", "reason": "aucun marqueur bouton et transcription impossible"}
+        start_abs = find_phrase_abs_ms(transcript, SPORT_START_PHRASES, "first")
+        end_abs = find_phrase_abs_ms(transcript, SPORT_END_PHRASES, "last")
+        if not start_abs:
+            return {"status": "none", "reason": "aucun marqueur bouton, phrase de début non entendue"}
+        source = "voix"
+
+    start_s = timeline_offset_for_abs_ms(timeline, start_abs)
+    end_s = timeline_offset_for_abs_ms(timeline, end_abs) if end_abs else None
+    if start_s is None:
+        return {"status": "none", "reason": f"marqueur de début ({source}) hors de la vidéo"}
+    total = sum(float(seg["durationSeconds"]) for seg in timeline)
+    if end_s is None or end_s <= start_s:
+        end_s = None                                      # jusqu'à la fin
+    if (end_s or total) - start_s < SPORT_MIN_SECONDS:
+        return {"status": "none", "reason": f"extrait trop court ({round((end_s or total) - start_s)} s), marqueur {source} douteux"}
+
+    out_name = build_sport_filename(payload.date, payload.coachName, payload.clienteName)
+    out_path = tmp / out_name
+    print(f"[SPORT] extrait {source} : {round(start_s)} s → {round(end_s) if end_s else 'fin'} s → {out_name}", flush=True)
+    extract_sport_video(final_output, start_s, end_s, out_path)
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        return {"status": "error", "reason": "extrait vide après ffmpeg"}
+
+    folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
+    if folder_id and rclone_drive_configured():
+        try:
+            res = upload_to_drive(out_path, folder_id, out_name)
+            url = res.get("url") or ""
+            print(f"[SPORT][DRIVE] OK -> {url or res.get('id')}", flush=True)
+            airtable_set_sport_video(payload.airtableRecordId or "", url, source)
+            return {"status": "ok", "source": source, "startS": round(start_s), "endS": round(end_s) if end_s else None,
+                    "fileName": out_name, "url": url}
+        except Exception as e:
+            print(f"[SPORT][DRIVE][ERREUR] {e}", flush=True)
+    key = f"final/{safe_filename(out_name[:-4])}/{out_name}"
+    s3.upload_file(str(out_path), S3_BUCKET_ENV, key)
+    return {"status": "s3_only", "source": source, "startS": round(start_s), "endS": round(end_s) if end_s else None,
+            "fileName": out_name, "s3Key": key}
+
+
+# =========================
 # ROUTES
 # =========================
 @app.on_event("startup")
@@ -1162,4 +1361,14 @@ def _build_final_video_impl(payload: BuildFinalVideoPayload):
         print(f"[FINAL] montage terminé : {final_output_name} ({final_output.stat().st_size} octets, "
               f"{round(total_duration)} s)", flush=True)
 
-        return deliver_final_file(final_output, final_output_name, payload)
+        result = deliver_final_file(final_output, final_output_name, payload)
+        # --- Extrait « séance sport » (bilans) : jamais bloquant pour la vidéo principale ---
+        try:
+            sport = produce_sport_extract(payload, final_output, timeline, tracks, local_files_by_key, tmp, s3)
+        except Exception as e:
+            sport = {"status": "error", "reason": str(e)[:300]}
+        print(f"[SPORT] résultat : {sport}", flush=True)
+        if sport.get("status") in ("none", "error", "s3_only") and is_bilan(payload.sessionType):
+            send_alert("extrait séance sport", payload.room, f"{sport.get('status')} — {sport.get('reason') or sport.get('fileName')}")
+        result["sport"] = sport
+        return result
