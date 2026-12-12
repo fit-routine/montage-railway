@@ -1624,6 +1624,16 @@ class LiveReplayPayload(BaseModel):
     deleteAfter: bool = True                 # supprimer de S3 les pistes utilisées une fois le replay SUR Drive
 
 
+def ffprobe_start_seconds(path: str) -> float:
+    """Horodatage du 1er élément du fichier (0 si inconnu)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time",
+                        "-of", "default=noprint_wrappers=1:nokey=1", path], capture_output=True, text=True)
+    try:
+        return max(0.0, float((r.stdout or "").strip()))
+    except Exception:
+        return 0.0
+
+
 def _live_replay_impl(payload: LiveReplayPayload) -> dict:
     s3 = get_s3()
     coach_ids = {p.strip().lower() for p in payload.coachParticipantIds if p and p.strip()}
@@ -1667,6 +1677,14 @@ def _live_replay_impl(payload: LiveReplayPayload) -> dict:
                 tiny_keys.append(t["key"])
                 raw.unlink()
                 continue
+            # 12/12/2026 (test live) : après une reconnexion, le 1er élément du fichier arrive souvent APRÈS
+            # l'heure du nom de fichier (l'image attend une image-clé). ffmpeg remet ce début à 0 en convertissant
+            # → le morceau était posé trop tôt (image en avance sur le son). On ajoute ce retard à l'heure de début.
+            lead = ffprobe_start_seconds(str(raw))
+            if 0 < lead < 300:
+                t["startMs"] += int(round(lead * 1000))
+            print(f"[LIVE] {t['kind']} {'coach' if t['coach'] else 'participante'} {t['participantId'][:8]} "
+                  f"début {t['startMs']} (retard 1er élément {round(lead, 3)} s)", flush=True)
             if t["kind"] == "video":
                 out = tmp / f"v_{i:03d}.mp4"
                 run_ffmpeg(["ffmpeg", "-y", "-threads", FFMPEG_THREADS, "-i", str(raw), "-an",
