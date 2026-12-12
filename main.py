@@ -135,16 +135,14 @@ class BuildFinalVideoPayload(BaseModel):
 
 
 class BuildSportExtractPayload(BaseModel):
-    """Extrait « séance sport » à partir d'une vidéo finale DÉJÀ déposée sur Drive, avec des timecodes donnés à la main
-    (rattrapage quand les boutons / les phrases ont manqué)."""
-    driveFolderId: str                      # dossier Drive contenant la vidéo finale (= dossier perso de la cliente)
-    sourceFileName: Optional[str] = None    # ex. « Seance BILAN de Monique avec Nico du 30 novembre 2026.mp4 »
-    driveFileId: Optional[str] = None       # ou l'ID Drive du fichier (lien « Vidéo séance (Drive) » d'Airtable)
-    startSec: float                         # position dans la vidéo finale, en secondes
-    endSec: Optional[float] = None          # None = jusqu'à la fin
-    date: str                               # YYYY-MM-DD (date de la séance, pour le nom du fichier)
+    """Extrait « séance sport » (caméra coach seule) à partir des pistes S3 d'une séance déjà montée, avec des timecodes
+    donnés à la main DANS LA VIDÉO MONTÉE (rattrapage quand les boutons / les phrases ont manqué)."""
+    date: str                               # YYYY-MM-DD (date de la séance, retrouve le manifest processed/)
     coachName: str = "Nico"
     clienteName: str = "Cliente"
+    startSec: float                         # position dans la vidéo finale montée, en secondes
+    endSec: Optional[float] = None          # None = jusqu'à la fin de la caméra coach
+    driveFolderId: Optional[str] = None     # dossier Drive perso de la cliente (sinon dossier de repli)
     airtableRecordId: Optional[str] = None
     source: str = "manuel"                  # valeur écrite dans « Marqueur séance sport »
 
@@ -594,6 +592,9 @@ def merge_and_split(intervals):
             chunk_dur = min(SEGMENT_MAX_DURATION_SECONDS, duration - offset)
             chunk = dict(seg)
             chunk["durationSeconds"] = chunk_dur
+            # 12/12/2026 : startMs/endMs du morceau (sinon la conversion instant absolu ↔ position vidéo est fausse)
+            chunk["startMs"] = int(seg["startMs"] + offset * 1000)
+            chunk["endMs"] = int(chunk["startMs"] + chunk_dur * 1000)
             chunk["baseOffset"] = seg["baseOffset"] + offset
             if seg["coachVideoKey"] is not None:
                 chunk["coachVideoOffset"] = seg["coachVideoOffset"] + offset
@@ -770,6 +771,75 @@ def timeline_offset_for_abs_ms(timeline: list, abs_ms: int) -> Optional[float]:
     return None                             # après la fin
 
 
+def abs_ms_for_timeline_offset(timeline: list, offset_s: float) -> Optional[int]:
+    """Inverse de timeline_offset_for_abs_ms : position (s) dans la vidéo montée → instant absolu (ms Unix)."""
+    pos = 0.0
+    for seg in timeline:
+        d = float(seg["durationSeconds"])
+        if offset_s <= pos + d:
+            return int(seg["startMs"]) + int(round((offset_s - pos) * 1000))
+        pos += d
+    return None
+
+
+def render_coach_only_extract(start_abs: int, end_abs: Optional[int], coach_videos: list, coach_audios: list,
+                              local_files_by_key: dict, tmp: Path, s3, out_path: Path) -> float:
+    """Rend l'extrait « séance sport » avec UNIQUEMENT la caméra et le micro du coach, plein écran,
+    entre deux instants absolus (ms Unix). Traverse les reconnexions du coach (un morceau par piste vidéo).
+    Renvoie la durée rendue (s)."""
+    coach_videos = sorted(coach_videos, key=lambda t: t["startMs"])
+    if not coach_videos:
+        raise RuntimeError("aucune piste vidéo coach")
+    if end_abs is None or end_abs <= start_abs:
+        end_abs = max(t["endMs"] for t in coach_videos)
+
+    def local(track):
+        path = local_files_by_key.get(track["key"])
+        if path is None:
+            path = tmp / safe_filename(track["storedFinalName"])
+            print(f"[SPORT] download s3://{S3_BUCKET_ENV}/{track['key']}", flush=True)
+            s3.download_file(S3_BUCKET_ENV, track["key"], str(path))
+            local_files_by_key[track["key"]] = path
+        return path
+
+    pieces, total = [], 0.0
+    for idx, cv in enumerate(coach_videos, start=1):
+        a, b = max(start_abs, cv["startMs"]), min(end_abs, cv["endMs"])
+        if b - a < 2000:
+            continue
+        dur = (b - a) / 1000.0
+        # piste audio coach qui couvre le mieux [a, b]
+        best, best_cov = None, 0
+        for ca in coach_audios:
+            cov = min(b, ca["endMs"]) - max(a, ca["startMs"])
+            if cov > best_cov:
+                best, best_cov = ca, cov
+        piece = tmp / f"sport_piece_{idx:03d}.mp4"
+        cmd = ["ffmpeg", "-y", "-ss", f"{(a - cv['startMs']) / 1000.0:.3f}", "-t", f"{dur:.3f}", "-i", str(local(cv))]
+        if best is not None:
+            cmd += ["-ss", f"{max(0.0, (a - best['startMs']) / 1000.0):.3f}", "-t", f"{dur:.3f}", "-i", str(local(best))]
+        else:
+            cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        cmd += ["-map", "0:v:0", "-map", "1:a:0",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30,format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-shortest", "-movflags", "+faststart", str(piece)]
+        print(f"[SPORT][PIECE {idx}] {round(dur)} s depuis {cv['storedFinalName']} (audio {'coach' if best else 'silence'})", flush=True)
+        run_ffmpeg(cmd)
+        if piece.exists() and piece.stat().st_size > 0:
+            pieces.append(piece)
+            total += dur
+    if not pieces:
+        raise RuntimeError("aucun morceau de caméra coach dans la fenêtre demandée")
+    if len(pieces) == 1:
+        shutil.move(str(pieces[0]), str(out_path))
+    else:
+        lst = tmp / "sport_concat.txt"
+        lst.write_text("\n".join(f"file '{escape_concat_path(p)}'" for p in pieces) + "\n", encoding="utf-8")
+        run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", "-movflags", "+faststart", str(out_path)])
+    return total
+
+
 def transcribe_coach_audio(audio_paths: list) -> list:
     """Transcrit les pistes audio du coach (MP3 processed/). Retourne [{start, end, text, fileStartMs}]
     en s relatives à chaque fichier. Import paresseux : faster-whisper n'est chargé que si besoin."""
@@ -810,6 +880,7 @@ def find_phrase_abs_ms(transcript: list, phrases: list, pick: str) -> Optional[i
 
 
 def extract_sport_video(final_output: Path, start_s: float, end_s: Optional[float], out_path: Path) -> None:
+    """(Plus utilisée depuis le 12/12/2026 : l'extrait est rendu caméra coach seule, voir render_coach_only_extract.)"""
     cmd = ["ffmpeg", "-y", "-ss", f"{max(0.0, start_s):.3f}"]
     if end_s is not None and end_s > start_s:
         cmd += ["-to", f"{end_s:.3f}"]
@@ -872,20 +943,25 @@ def produce_sport_extract(payload, final_output: Path, timeline: list, tracks: l
             return {"status": "none", "reason": "aucun marqueur bouton, phrase de début non entendue"}
         source = "voix"
 
-    start_s = timeline_offset_for_abs_ms(timeline, start_abs)
-    end_s = timeline_offset_for_abs_ms(timeline, end_abs) if end_abs else None
-    if start_s is None:
-        return {"status": "none", "reason": f"marqueur de début ({source}) hors de la vidéo"}
-    total = sum(float(seg["durationSeconds"]) for seg in timeline)
-    if end_s is None or end_s <= start_s:
-        end_s = None                                      # jusqu'à la fin
-    if (end_s or total) - start_s < SPORT_MIN_SECONDS:
-        return {"status": "none", "reason": f"extrait trop court ({round((end_s or total) - start_s)} s), marqueur {source} douteux"}
+    coach_videos = [t for t in tracks if t["role"] == "coach" and t["type"] == "video"]
+    coach_audios = [t for t in tracks if t["role"] == "coach" and t["type"] == "audio"]
+    if not coach_videos:
+        return {"status": "none", "reason": "pas de piste vidéo coach"}
+    coach_end = max(t["endMs"] for t in coach_videos)
+    if start_abs >= coach_end:
+        return {"status": "none", "reason": f"marqueur de début ({source}) après la fin de la caméra coach"}
+    if not end_abs or end_abs <= start_abs:
+        end_abs = coach_end                               # jusqu'à la fin
+    if (end_abs - start_abs) / 1000.0 < SPORT_MIN_SECONDS:
+        return {"status": "none", "reason": f"extrait trop court ({round((end_abs - start_abs) / 1000)} s), marqueur {source} douteux"}
 
     out_name = build_sport_filename(payload.date, payload.coachName, payload.clienteName)
     out_path = tmp / out_name
-    print(f"[SPORT] extrait {source} : {round(start_s)} s → {round(end_s) if end_s else 'fin'} s → {out_name}", flush=True)
-    extract_sport_video(final_output, start_s, end_s, out_path)
+    start_s, end_s = timeline_offset_for_abs_ms(timeline, start_abs), timeline_offset_for_abs_ms(timeline, end_abs)
+    print(f"[SPORT] extrait {source} (caméra coach seule) : {round(start_s or 0)} s → {round(end_s) if end_s else 'fin'} s "
+          f"de la vidéo montée → {out_name}", flush=True)
+    rendered = render_coach_only_extract(start_abs, end_abs, coach_videos, coach_audios, local_files_by_key, tmp, s3, out_path)
+    start_s, end_s = start_s or 0.0, start_s and (start_s + rendered)
     if not out_path.exists() or out_path.stat().st_size == 0:
         return {"status": "error", "reason": "extrait vide après ffmpeg"}
 
@@ -1161,28 +1237,27 @@ def build_final_video(payload: BuildFinalVideoPayload, background: BackgroundTas
             "airtableRecordId": payload.airtableRecordId}
 
 
-def drive_file_name_by_id(folder_id: str, file_id: str) -> str:
-    """Retrouve le nom d'un fichier du dossier Drive folder_id à partir de son ID (lsjson expose « ID »)."""
-    rclone = get_rclone()
-    r = subprocess.run([rclone, "--drive-root-folder-id", folder_id, "lsjson", "--files-only", f"{RCLONE_REMOTE}:"],
-                       capture_output=True, text=True, timeout=300)
-    if r.returncode != 0:
-        raise RuntimeError(f"rclone lsjson a échoué: {r.stderr[-500:]}")
-    for e in json.loads(r.stdout or "[]"):
-        if e.get("ID") == file_id:
-            return e["Name"]
-    raise RuntimeError(f"fichier Drive {file_id} introuvable dans le dossier {folder_id}")
-
-
-def download_from_drive(folder_id: str, file_name: str, local_path: Path) -> None:
-    """Télécharge « file_name » depuis le dossier Drive folder_id (même mécanique que upload_to_drive, en sens inverse)."""
-    rclone = get_rclone()
-    base = [rclone, "--drive-root-folder-id", folder_id, "--retries", "5", "--low-level-retries", "20"]
-    print(f"[DRIVE] download « {file_name} » depuis dossier {folder_id}", flush=True)
-    r = subprocess.run(base + ["copyto", f"{RCLONE_REMOTE}:{file_name}", str(local_path)],
-                       capture_output=True, text=True, timeout=3600)
-    if r.returncode != 0 or not local_path.exists() or local_path.stat().st_size == 0:
-        raise RuntimeError(f"rclone copyto (download) a échoué ({r.returncode}): {r.stderr[-800:]}")
+def load_session_tracks(date_value, coach_name, cliente_name, tmp: Path, s3):
+    """Relit le manifest processed/ d'une séance et renvoie (tracks, timeline) comme dans le montage final."""
+    manifest_key = build_manifest_key(date_value, coach_name, cliente_name)
+    local_manifest = tmp / "_session_manifest.json"
+    s3.download_file(S3_BUCKET_ENV, manifest_key, str(local_manifest))
+    manifest = json.loads(local_manifest.read_text(encoding="utf-8"))
+    tracks = []
+    for f in manifest.get("processedFiles", []):
+        if f.get("role") == "cliente" and cliente_name and not same_client_name(f.get("participantName") or "", cliente_name):
+            continue
+        start_ms, duration_s = f.get("streamStartMs"), float(f.get("durationSeconds") or 0)
+        if start_ms is None or duration_s <= 0:
+            continue
+        tracks.append({"key": f["key"], "role": f["role"], "type": f["type"],
+                       "participantName": f.get("participantName"), "participantId": f.get("participantId"),
+                       "storedFinalName": f.get("storedFinalName") or f["key"].split("/")[-1],
+                       "startMs": int(start_ms), "endMs": int(start_ms + duration_s * 1000), "durationSeconds": duration_s})
+    pick = lambda role, typ: [t for t in tracks if t["role"] == role and t["type"] == typ]
+    timeline = build_timeline(pick("cliente", "video"), pick("cliente", "audio"), pick("coach", "video"), pick("coach", "audio"), 3600.0)
+    timeline = [s for s in timeline if float(s["durationSeconds"]) >= MIN_SEGMENT_SECONDS]
+    return tracks, timeline
 
 
 _SPORT_IN_FLIGHT: set = set()
@@ -1191,30 +1266,29 @@ _SPORT_IN_FLIGHT: set = set()
 def _build_sport_extract_job(payload: BuildSportExtractPayload, out_name: str) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="sport-"))
     try:
-        file_name = payload.sourceFileName or ""
-        if not file_name:
-            if not payload.driveFileId:
-                raise RuntimeError("sourceFileName ou driveFileId requis")
-            file_name = drive_file_name_by_id(payload.driveFolderId, payload.driveFileId)
-        src = tmp / safe_filename(file_name)
-        download_from_drive(payload.driveFolderId, file_name, src)
-        total = ffprobe_duration_seconds(str(src))
-        end_s = payload.endSec if (payload.endSec is not None and payload.endSec > payload.startSec) else None
-        if payload.startSec >= total:
-            raise RuntimeError(f"startSec {payload.startSec} ≥ durée de la vidéo {round(total)} s")
+        s3 = get_s3()
+        tracks, timeline = load_session_tracks(payload.date, payload.coachName, payload.clienteName, tmp, s3)
+        if not timeline:
+            raise RuntimeError("timeline vide (manifest sans co-présence coach + cliente)")
+        start_abs = abs_ms_for_timeline_offset(timeline, payload.startSec)
+        if start_abs is None:
+            raise RuntimeError(f"startSec {payload.startSec} au-delà de la vidéo montée ({round(sum(float(x['durationSeconds']) for x in timeline))} s)")
+        end_abs = abs_ms_for_timeline_offset(timeline, payload.endSec) if (payload.endSec and payload.endSec > payload.startSec) else None
+        coach_videos = [t for t in tracks if t["role"] == "coach" and t["type"] == "video"]
+        coach_audios = [t for t in tracks if t["role"] == "coach" and t["type"] == "audio"]
         out_path = tmp / out_name
-        print(f"[SPORT] extrait manuel : {round(payload.startSec)} s → {round(end_s) if end_s else 'fin'} s "
-              f"(vidéo {round(total)} s) → {out_name}", flush=True)
-        extract_sport_video(src, payload.startSec, end_s, out_path)
-        if not out_path.exists() or out_path.stat().st_size == 0:
-            raise RuntimeError("extrait vide après ffmpeg")
-        res = upload_to_drive(out_path, payload.driveFolderId, out_name)
+        print(f"[SPORT] extrait manuel (caméra coach seule) : {payload.startSec} s → {payload.endSec or 'fin'} s → {out_name}", flush=True)
+        rendered = render_coach_only_extract(start_abs, end_abs, coach_videos, coach_audios, {}, tmp, s3, out_path)
+        folder_id = (payload.driveFolderId or "").strip() or DRIVE_FALLBACK_FOLDER_ID
+        if not (folder_id and rclone_drive_configured()):
+            raise RuntimeError("pas de dossier Drive cible / rclone non configuré")
+        res = upload_to_drive(out_path, folder_id, out_name)
         url = res.get("url") or ""
-        print(f"[SPORT][DRIVE] OK -> {url or res.get('id')} ({round(ffprobe_duration_seconds(str(out_path)))} s)", flush=True)
+        print(f"[SPORT][DRIVE] OK -> {url or res.get('id')} ({round(rendered)} s)", flush=True)
         airtable_set_sport_video(payload.airtableRecordId or "", url, payload.source)
     except Exception as e:
         print(f"[SPORT][ERREUR] {e}", flush=True)
-        send_alert("extrait séance sport (manuel)", payload.sourceFileName or payload.driveFileId, str(e))
+        send_alert("extrait séance sport (manuel)", f"{payload.clienteName} {payload.date}", str(e))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         with _PROCESS_IN_FLIGHT_LOCK:
@@ -1229,14 +1303,19 @@ def build_sport_extract(payload: BuildSportExtractPayload, background: Backgroun
         raise HTTPException(status_code=401, detail="invalid api key")
     if not rclone_drive_configured():
         raise HTTPException(status_code=503, detail="rclone Drive non configuré")
+    try:
+        get_s3().head_object(Bucket=S3_BUCKET_ENV, Key=build_manifest_key(payload.date, payload.coachName, payload.clienteName))
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"manifest not found for this session: {str(e)}")
     out_name = build_sport_filename(payload.date, payload.coachName, payload.clienteName)
     with _PROCESS_IN_FLIGHT_LOCK:
         if out_name in _SPORT_IN_FLIGHT:
             return {"status": "already_running", "fileName": out_name}
         _SPORT_IN_FLIGHT.add(out_name)
     background.add_task(_build_sport_extract_job, payload, out_name)
-    return {"status": "accepted", "fileName": out_name, "driveFolderId": payload.driveFolderId,
-            "startSec": payload.startSec, "endSec": payload.endSec, "airtableRecordId": payload.airtableRecordId}
+    return {"status": "accepted", "fileName": out_name, "driveFolderId": payload.driveFolderId or DRIVE_FALLBACK_FOLDER_ID,
+            "startSec": payload.startSec, "endSec": payload.endSec, "airtableRecordId": payload.airtableRecordId,
+            "rendu": "caméra coach seule, plein écran"}
 
 
 @app.post("/deliver-recording", status_code=202)
