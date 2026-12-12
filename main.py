@@ -889,6 +889,16 @@ def extract_sport_video(final_output: Path, start_s: float, end_s: Optional[floa
     run_ffmpeg(cmd)
 
 
+def airtable_set_sport_marker(record_id: str, text: str) -> None:
+    if not (AIRTABLE_TOKEN and record_id):
+        return
+    url = f"https://api.airtable.com/v0/{AIRTABLE_SEANCES_BASE}/{AIRTABLE_SEANCES_TABLE}/{record_id}"
+    req = urllib.request.Request(url, data=json.dumps({"fields": {"Marqueur séance sport": text}}).encode("utf-8"), method="PATCH",
+                                 headers={"Authorization": f"Bearer {AIRTABLE_TOKEN}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        print(f"[SPORT][AIRTABLE] marqueur écrit (HTTP {r.status})", flush=True)
+
+
 def airtable_set_sport_video(record_id: str, video_url: str, source: str) -> None:
     if not (AIRTABLE_TOKEN and record_id and video_url):
         return
@@ -1287,8 +1297,14 @@ def _build_sport_extract_job(payload: BuildSportExtractPayload, out_name: str) -
         print(f"[SPORT][DRIVE] OK -> {url or res.get('id')} ({round(rendered)} s)", flush=True)
         airtable_set_sport_video(payload.airtableRecordId or "", url, payload.source)
     except Exception as e:
-        print(f"[SPORT][ERREUR] {e}", flush=True)
+        import traceback
+        print(f"[SPORT][ERREUR] {e}\n{traceback.format_exc()[-2000:]}", flush=True)
         send_alert("extrait séance sport (manuel)", f"{payload.clienteName} {payload.date}", str(e))
+        # Trace lisible dans Airtable (le webhook d'alerte n'est pas toujours configuré)
+        try:
+            airtable_set_sport_marker(payload.airtableRecordId or "", f"ERREUR {payload.source} : {str(e)[:200]}")
+        except Exception:
+            pass
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         with _PROCESS_IN_FLIGHT_LOCK:
@@ -1538,7 +1554,14 @@ def _build_final_video_impl(payload: BuildFinalVideoPayload):
         try:
             sport = produce_sport_extract(payload, final_output, timeline, tracks, local_files_by_key, tmp, s3)
         except Exception as e:
+            import traceback
+            print(f"[SPORT][ERREUR] {traceback.format_exc()[-2000:]}", flush=True)
             sport = {"status": "error", "reason": str(e)[:300]}
+        if sport.get("status") in ("none", "error") and is_bilan(payload.sessionType):
+            try:
+                airtable_set_sport_marker(payload.airtableRecordId or "", f"PAS D'EXTRAIT : {sport.get('reason', '')[:200]}")
+            except Exception:
+                pass
         print(f"[SPORT] résultat : {sport}", flush=True)
         if sport.get("status") in ("none", "error", "s3_only") and is_bilan(payload.sessionType):
             send_alert("extrait séance sport", payload.room, f"{sport.get('status')} — {sport.get('reason') or sport.get('fileName')}")
