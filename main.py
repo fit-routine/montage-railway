@@ -1600,3 +1600,215 @@ def _build_final_video_impl(payload: BuildFinalVideoPayload):
             send_alert("extrait séance sport", payload.room, f"{sport.get('status')} — {sport.get('reason') or sport.get('fileName')}")
         result["sport"] = sport
         return result
+
+
+# =========================
+# REPLAY DES LIVES COLLECTIFS (12/12/2026)
+# =========================
+# Problème corrigé : quand la connexion du coach saute, Daily coupe sa piste micro et en démarre une
+# NOUVELLE dans S3 (nouveau fichier cam-audio, parfois nouveau participant_id). Les workflows n8n ne
+# prenaient qu'UN fichier audio → replay muet après la coupure (12/12 : 8h à ~10 min, 8h30 à 22:18).
+# Ici on prend TOUTES les pistes : chaque morceau vidéo du coach est remis à sa place dans le temps
+# (trou = écran noir), et TOUS les morceaux audio (coach + participantes) sont posés à leur heure réelle
+# puis mixés → le replay contient la conversation complète (questions des clientes comprises).
+# L'heure de début de chaque morceau est dans le nom du fichier Daily : <session>-<participant>-cam-<type>-<début ms>.
+
+class LiveReplayPayload(BaseModel):
+    bucket: str = "records-clientes"
+    room: Optional[str] = None
+    keys: List[str]                          # toutes les pistes brutes Daily de la séance (audio + vidéo)
+    coachParticipantIds: List[str]           # participant_id du coach (plusieurs s'il s'est reconnecté)
+    finalName: str                           # ex. « S6 12 décembre.mp4 »
+    driveFolderId: str                       # dossier Drive des replays
+    includeParticipantsAudio: bool = True    # mixer aussi le micro des participantes (questions)
+    deleteAfter: bool = True                 # supprimer de S3 les pistes utilisées une fois le replay SUR Drive
+
+
+def _live_replay_impl(payload: LiveReplayPayload) -> dict:
+    s3 = get_s3()
+    coach_ids = {p.strip().lower() for p in payload.coachParticipantIds if p and p.strip()}
+    if not coach_ids:
+        raise RuntimeError("aucun participant_id coach fourni")
+
+    tracks = []
+    for key in dict.fromkeys(payload.keys):            # dédoublonné, ordre conservé
+        meta = extract_key_metadata(key)
+        if not meta["participantId"] or meta["segmentStartMs"] is None:
+            print(f"[LIVE] clé ignorée (format Daily inconnu) : {key}", flush=True)
+            continue
+        is_coach = meta["participantId"].lower() in coach_ids
+        if meta["mediaKind"] == "video" and not is_coach:
+            continue                                     # vidéos des clientes : gérées par n8n (dossiers perso)
+        if meta["mediaKind"] == "audio" and not is_coach and not payload.includeParticipantsAudio:
+            continue
+        tracks.append({"key": key, "kind": meta["mediaKind"], "coach": is_coach,
+                       "participantId": meta["participantId"], "startMs": meta["segmentStartMs"]})
+
+    coach_videos = [t for t in tracks if t["kind"] == "video"]
+    audios = [t for t in tracks if t["kind"] == "audio"]
+    print(f"[LIVE] {payload.room} : {len(coach_videos)} morceau(x) vidéo coach, "
+          f"{sum(1 for a in audios if a['coach'])} morceau(x) audio coach, "
+          f"{sum(1 for a in audios if not a['coach'])} audio(s) participantes", flush=True)
+    if not coach_videos:
+        raise RuntimeError("aucune piste vidéo du coach parmi les clés reçues")
+
+    used_keys, tiny_keys = [], []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+
+        # --- 1. téléchargement + normalisation (durée fiable) ---
+        for i, t in enumerate(tracks, start=1):
+            raw = tmp / f"raw_{i:03d}.{'webm' if t['kind'] == 'video' else 'weba'}"
+            s3.download_file(payload.bucket, t["key"], str(raw))
+            size = raw.stat().st_size
+            if size < (MIN_VIDEO_BYTES if t["kind"] == "video" else MIN_AUDIO_BYTES):
+                print(f"[LIVE] morceau trop petit ignoré ({size} o) : {t['key']}", flush=True)
+                t["skip"] = True
+                tiny_keys.append(t["key"])
+                raw.unlink()
+                continue
+            if t["kind"] == "video":
+                out = tmp / f"v_{i:03d}.mp4"
+                run_ffmpeg(["ffmpeg", "-y", "-threads", FFMPEG_THREADS, "-i", str(raw), "-an",
+                            "-vf", "fps=30,scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,"
+                                   "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30", str(out)])
+            else:
+                out = tmp / f"a_{i:03d}.wav"
+                # aresample=async : un trou dans les horodatages d'un morceau est rempli de silence (reste calé)
+                run_ffmpeg(["ffmpeg", "-y", "-i", str(raw), "-vn", "-af", "aresample=async=1:first_pts=0",
+                            "-ar", "48000", "-ac", "2", str(out)])
+            raw.unlink()
+            t["path"] = out
+            t["endMs"] = t["startMs"] + int(ffprobe_duration_seconds(str(out)) * 1000)
+            used_keys.append(t["key"])
+
+        coach_videos = sorted([t for t in coach_videos if not t.get("skip")], key=lambda t: t["startMs"])
+        audios = [t for t in audios if not t.get("skip")]
+        if not coach_videos:
+            raise RuntimeError("toutes les pistes vidéo du coach sont vides")
+        t0 = coach_videos[0]["startMs"]
+        t1 = max(t["endMs"] for t in coach_videos)
+        total = (t1 - t0) / 1000.0
+
+        # --- 2. vidéo : morceaux du coach remis bout à bout, trou = écran noir ---
+        pieces, cursor = [], t0
+        for n, v in enumerate(coach_videos, start=1):
+            if v["endMs"] <= cursor:
+                continue                                   # morceau entièrement recouvert par le précédent
+            gap = (v["startMs"] - cursor) / 1000.0
+            if gap >= 0.05:                                 # même un petit trou : sinon l'image prend de l'avance sur le son
+                black = tmp / f"black_{n:03d}.mp4"
+                run_ffmpeg(["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=black:s=1920x1080:r=30:d={gap:.3f}",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                            "-r", "30", str(black)])
+                pieces.append(black)
+                print(f"[LIVE] trou vidéo coach de {round(gap, 1)} s → écran noir", flush=True)
+            if v["startMs"] < cursor:                       # chevauchement : on coupe le début
+                cut = tmp / f"cut_{n:03d}.mp4"
+                run_ffmpeg(["ffmpeg", "-y", "-ss", f"{(cursor - v['startMs']) / 1000.0:.3f}", "-i", str(v["path"]),
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                            "-r", "30", str(cut)])
+                pieces.append(cut)
+            else:
+                pieces.append(v["path"])
+            cursor = v["endMs"]
+        video_out = tmp / "video.mp4"
+        if len(pieces) == 1:
+            video_out = pieces[0]
+        else:
+            lst = tmp / "video_concat.txt"
+            lst.write_text("".join(f"file '{escape_concat_path(p)}'\n" for p in pieces), encoding="utf-8")
+            run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(video_out)])
+
+        # --- 3. audio : chaque morceau posé à son heure réelle, puis mixage ---
+        cmd, chains, labels = ["ffmpeg", "-y"], [], []
+        for a in audios:
+            if a["endMs"] <= t0 or a["startMs"] >= t1:
+                continue                                   # hors de la fenêtre vidéo
+            idx = len(labels)
+            cmd += ["-i", str(a["path"])]
+            delay = a["startMs"] - t0
+            if delay >= 0:
+                chains.append(f"[{idx}:a]adelay={delay}:all=1[a{idx}]")
+            else:
+                chains.append(f"[{idx}:a]atrim=start={-delay / 1000.0:.3f},asetpts=PTS-STARTPTS[a{idx}]")
+            labels.append(f"[a{idx}]")
+        if labels:
+            if len(labels) > 1:
+                chains.append("".join(labels) + f"amix=inputs={len(labels)}:duration=longest:"
+                                                  "dropout_transition=0:normalize=0[mix]")
+            else:
+                chains.append(f"{labels[0]}anull[mix]")
+            chains.append(f"[mix]alimiter=limit=0.95,apad,atrim=0:{total:.3f}[aout]")
+        else:
+            cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+            chains.append(f"[0:a]atrim=0:{total:.3f}[aout]")
+        script = tmp / "audio_filter.txt"
+        script.write_text(";".join(chains), encoding="utf-8")
+        audio_out = tmp / "audio.m4a"
+        cmd += ["-filter_complex_script", str(script), "-map", "[aout]",
+                "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", str(audio_out)]
+        print(f"[LIVE] mixage de {len(labels)} morceau(x) audio sur {round(total)} s", flush=True)
+        run_ffmpeg(cmd)
+
+        # --- 4. assemblage + dépôt Drive ---
+        final_name = safe_filename(payload.finalName)
+        final_output = tmp / final_name
+        run_ffmpeg(["ffmpeg", "-y", "-i", str(video_out), "-i", str(audio_out), "-map", "0:v:0", "-map", "1:a:0",
+                    "-c", "copy", "-t", f"{total:.3f}", "-movflags", "+faststart", str(final_output)])
+        print(f"[LIVE] replay prêt : {final_name} ({final_output.stat().st_size} o, {round(total)} s)", flush=True)
+
+        try:
+            drive = upload_to_drive(final_output, payload.driveFolderId, final_name)
+        except Exception as e:
+            backup_key = f"final/{final_name}"
+            s3.upload_file(str(final_output), S3_BUCKET_ENV, backup_key)
+            raise RuntimeError(f"dépôt Drive impossible ({e}) : replay copié dans s3://{S3_BUCKET_ENV}/{backup_key}, "
+                               f"pistes brutes CONSERVÉES sur S3")
+
+    # --- 5. nettoyage S3 : seulement une fois le replay vérifié sur Drive ---
+    deleted = 0
+    if payload.deleteAfter:
+        for key in used_keys + tiny_keys:
+            try:
+                s3.delete_object(Bucket=payload.bucket, Key=key)
+                deleted += 1
+            except Exception as e:
+                print(f"[LIVE] suppression S3 impossible {key} : {e}", flush=True)
+    return {"status": "delivered", "drive": drive, "durationSeconds": round(total),
+            "coachVideoPieces": len(coach_videos), "audioPiecesMixed": len(labels), "deletedFromS3": deleted}
+
+
+def _live_replay_job(payload: LiveReplayPayload, job_key: str):
+    started = time.time()
+    try:
+        with HEAVY_JOB_LOCK:
+            result = _live_replay_impl(payload)
+        print(f"[LIVE] terminé {payload.room} en {round(time.time() - started)} s : {result}", flush=True)
+    except Exception as e:
+        import traceback
+        print(f"[LIVE][ERREUR] {traceback.format_exc()[-3000:]}", flush=True)
+        send_alert("replay live", payload.room, e)
+    finally:
+        with _PROCESS_IN_FLIGHT_LOCK:
+            _FINAL_IN_FLIGHT.discard(job_key)
+
+
+@app.post("/build-live-replay", status_code=202)
+def build_live_replay(payload: LiveReplayPayload, background: BackgroundTasks, x_api_key: str = Header(default="")):
+    """Replay d'un live collectif (salles fit-routine-live / fit-routine-eternelle) en tâche de fond."""
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="invalid api key")
+    if not payload.keys:
+        raise HTTPException(status_code=400, detail="aucune clé S3 reçue")
+    if not payload.driveFolderId:
+        raise HTTPException(status_code=400, detail="driveFolderId manquant")
+    job_key = f"live:{payload.room}:{payload.finalName}"
+    with _PROCESS_IN_FLIGHT_LOCK:
+        if job_key in _FINAL_IN_FLIGHT:
+            return {"status": "already_running", "room": payload.room, "finalName": payload.finalName}
+        _FINAL_IN_FLIGHT.add(job_key)
+    background.add_task(_live_replay_job, payload, job_key)
+    return {"status": "accepted", "room": payload.room, "finalName": payload.finalName,
+            "keyCount": len(payload.keys), "coachParticipantIds": payload.coachParticipantIds}
