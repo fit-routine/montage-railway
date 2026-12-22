@@ -1639,6 +1639,9 @@ class LiveReplayPayload(BaseModel):
     driveFolderId: str                       # dossier Drive des replays
     includeParticipantsAudio: bool = True    # mixer aussi le micro des participantes (questions)
     deleteAfter: bool = True                 # supprimer de S3 les pistes utilisées une fois le replay SUR Drive
+    speakerView: bool = True                 # 22/12/2026 : montrer la cliente qui parle (plein écran, coach en vignette)
+    minSpeechSeconds: float = 3.0            # durée minimale d'une prise de parole pour basculer l'image
+    deleteKeys: List[str] = []               # vidéos clientes DÉJÀ copiées sur Drive par n8n : supprimées de S3 après le replay
 
 
 def ffprobe_start_seconds(path: str) -> float:
@@ -1650,6 +1653,209 @@ def ffprobe_start_seconds(path: str) -> float:
     except Exception:
         return 0.0
 
+# ---------- Vue « qui parle » (22/12/2026) ----------
+# Quand une cliente parle au moins minSpeechSeconds, l'image passe sur sa caméra en plein écran, le coach reste
+# visible en vignette en bas à droite. Détection : niveau de SON de son micro, comparé à SON propre bruit de fond.
+SV_FPS = 30
+SV_WIN = 0.1            # fenêtre d'analyse (s)
+SV_GAP_FILL = 0.8       # silences courts (respiration) ignorés dans une prise de parole
+SV_PAD_BEFORE = 0.3
+SV_PAD_AFTER = 0.8
+SV_MIN_SHOT = 2.0       # après découpage des chevauchements, on ne garde pas un plan plus court
+SV_NOISY_RATIO = 0.35   # micro « actif » plus de 35 % du temps → micro bruyant (télé, écho) → ignoré
+
+
+def _speech_segments(wav: Path, min_s: float):
+    """Prises de parole [(début s, fin s)] relatives au début du fichier, + statistiques."""
+    import numpy as np
+    proc = subprocess.run(["ffmpeg", "-v", "error", "-i", str(wav), "-ac", "1", "-ar", "8000",
+                           "-f", "s16le", "-"], capture_output=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"lecture audio impossible : {proc.stderr[-300:]}")
+    x = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32)
+    w = int(8000 * SV_WIN)
+    n = len(x) // w
+    if n < 50:
+        return [], {"reason": "trop court"}
+    rms = np.sqrt(np.mean(x[: n * w].reshape(n, w) ** 2, axis=1))
+    db = 20 * np.log10(rms / 32768.0 + 1e-9)
+    audible = db > -85                                   # micro coupé = silence numérique
+    if audible.sum() < 50:
+        return [], {"reason": "micro coupé"}
+    floor = float(np.percentile(db[audible], 20))
+    thr = max(floor + 18.0, -42.0)
+    active = db > thr
+    # combler les petits silences
+    gap = int(SV_GAP_FILL / SV_WIN)
+    idx = np.flatnonzero(active)
+    segs = []
+    if len(idx):
+        start = prev = int(idx[0])
+        for i in idx[1:]:
+            i = int(i)
+            if i - prev > gap + 1:
+                segs.append((start, prev + 1))
+                start = i
+            prev = i
+        segs.append((start, prev + 1))
+    out = []
+    for a, b in segs:
+        dur = (b - a) * SV_WIN
+        if dur < min_s:
+            continue
+        if active[a:b].mean() < 0.5:                     # pas assez dense pour être de la parole
+            continue
+        out.append((max(0.0, a * SV_WIN - SV_PAD_BEFORE), b * SV_WIN + SV_PAD_AFTER))
+    ratio = float(active[audible].mean())
+    stats = {"floorDb": round(floor, 1), "thrDb": round(thr, 1), "activeRatio": round(ratio, 3),
+             "audibleSeconds": round(float(audible.sum()) * SV_WIN)}
+    if ratio > SV_NOISY_RATIO and audible.sum() * SV_WIN > 300:
+        stats["reason"] = "micro bruyant ignoré"
+        return [], stats
+    return out, stats
+
+
+def _sv_encode_args():
+    return ["-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-r", str(SV_FPS), "-video_track_timescale", "15360"]
+
+
+def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
+                  coach_video: Path, t0: int, t1: int, min_s: float):
+    """Renvoie (chemin vidéo avec vue « qui parle » ou None, infos)."""
+    # 1. prises de parole des participantes (heure absolue ms)
+    shots = []
+    stats_by_pid = {}
+    for a in audios:
+        if a["coach"] or not a.get("path"):
+            continue
+        segs, st = _speech_segments(a["path"], min_s)
+        pid = a["participantId"].lower()
+        stats_by_pid.setdefault(pid, []).append({**st, "segments": len(segs)})
+        for s0, s1 in segs:
+            shots.append({"pid": pid, "s": a["startMs"] + int(s0 * 1000), "e": a["startMs"] + int(s1 * 1000)})
+    for pid, st in stats_by_pid.items():
+        print(f"[LIVE][VUE QUI PARLE] participante {pid[:8]} : {st}", flush=True)
+    if not shots:
+        return None, {"enabled": True, "shots": 0, "reason": "aucune prise de parole détectée"}
+
+    # 2. une seule personne à l'écran à la fois, pas de plans trop courts
+    shots.sort(key=lambda x: x["s"])
+    clean = []
+    for sh in shots:
+        sh = {**sh, "s": max(sh["s"], t0), "e": min(sh["e"], t1)}
+        if clean and sh["pid"] == clean[-1]["pid"] and sh["s"] - clean[-1]["e"] < 2000:
+            clean[-1]["e"] = max(clean[-1]["e"], sh["e"])
+            continue
+        if clean and sh["s"] < clean[-1]["e"]:
+            sh["s"] = clean[-1]["e"]
+        if sh["e"] - sh["s"] >= SV_MIN_SHOT * 1000:
+            clean.append(sh)
+    if not clean:
+        return None, {"enabled": True, "shots": 0, "reason": "prises de parole trop courtes"}
+
+    # 3. caméras des clientes qui ont parlé (seulement celles-là sont téléchargées)
+    needed = {sh["pid"] for sh in clean}
+    cams = {}
+    for n, cv in enumerate(client_videos, start=1):
+        if cv["participantId"] not in needed:
+            continue
+        raw = tmp / f"cam_{n:03d}.webm"
+        s3.download_file(bucket, cv["key"], str(raw))
+        if raw.stat().st_size < MIN_VIDEO_BYTES:
+            raw.unlink()
+            continue
+        lead = ffprobe_start_seconds(str(raw))
+        start = cv["startMs"] + (int(round(lead * 1000)) if 0 < lead < 300 else 0)
+        cams.setdefault(cv["participantId"], []).append({"path": raw, "startMs": start})
+
+    # 4. un petit clip plein écran par prise de parole, calé sur la grille d'images du replay
+    total_frames = int(round((t1 - t0) / 1000.0 * SV_FPS))
+    vf = (f"fps={SV_FPS},scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,"
+          "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p")
+    placed = []
+    for k, sh in enumerate(clean, start=1):
+        pieces = sorted(cams.get(sh["pid"], []), key=lambda c: c["startMs"])
+        cam = None
+        for c in pieces:
+            if c["startMs"] <= sh["s"] + 500:
+                cam = c
+        if cam is None:
+            later = [c for c in pieces if sh["s"] < c["startMs"] < sh["e"] - SV_MIN_SHOT * 1000]
+            if not later:
+                continue                                     # caméra coupée : on reste sur le coach
+            cam = later[0]
+            sh = {**sh, "s": cam["startMs"]}
+        fs = int(round((sh["s"] - t0) / 1000.0 * SV_FPS))
+        fe = min(int(round((sh["e"] - t0) / 1000.0 * SV_FPS)), total_frames)
+        if placed and fs < placed[-1]["fe"]:
+            fs = placed[-1]["fe"]
+        if fe - fs < SV_MIN_SHOT * SV_FPS:
+            continue
+        offset = max(0.0, (t0 + fs * 1000.0 / SV_FPS - cam["startMs"]) / 1000.0)
+        clip = tmp / f"shot_{k:03d}.mp4"
+        try:
+            run_ffmpeg(["ffmpeg", "-y", "-threads", FFMPEG_THREADS, "-ss", f"{offset:.3f}", "-i", str(cam["path"]),
+                        "-frames:v", str(fe - fs), "-vf", vf] + _sv_encode_args() + [str(clip)])
+            got = int(round(ffprobe_duration_seconds(str(clip)) * SV_FPS))
+        except Exception as e:
+            print(f"[LIVE][VUE QUI PARLE] plan {k} ignoré : {e}", flush=True)
+            continue
+        if got < fe - fs:                                    # la caméra s'arrête avant la fin de la prise de parole
+            fe = fs + got
+        if fe - fs < SV_MIN_SHOT * SV_FPS:
+            continue
+        placed.append({"fs": fs, "fe": fe, "clip": clip, "pid": sh["pid"]})
+    for lst in cams.values():
+        for c in lst:
+            try:
+                c["path"].unlink()
+            except Exception:
+                pass
+    if not placed:
+        return None, {"enabled": True, "shots": 0, "reason": "pas de caméra pendant les prises de parole"}
+
+    # 5. piste « clientes » de la durée du replay (noir entre les plans), puis superposition sur le coach
+    parts, cursor = [], 0
+    for m, pl in enumerate(placed, start=1):
+        if pl["fs"] > cursor:
+            blk = tmp / f"sv_black_{m:03d}.mp4"
+            run_ffmpeg(["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=black:s=1920x1080:r={SV_FPS}",
+                        "-frames:v", str(pl["fs"] - cursor)] + _sv_encode_args() + [str(blk)])
+            parts.append(blk)
+        if pl["fe"] - pl["fs"] < int(round(ffprobe_duration_seconds(str(pl["clip"])) * SV_FPS)):
+            cut = tmp / f"shot_cut_{m:03d}.mp4"
+            run_ffmpeg(["ffmpeg", "-y", "-i", str(pl["clip"]), "-frames:v", str(pl["fe"] - pl["fs"])]
+                       + _sv_encode_args() + [str(cut)])
+            pl["clip"] = cut
+        parts.append(pl["clip"])
+        cursor = pl["fe"]
+    if total_frames > cursor:
+        blk = tmp / "sv_black_end.mp4"
+        run_ffmpeg(["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=black:s=1920x1080:r={SV_FPS}",
+                    "-frames:v", str(total_frames - cursor)] + _sv_encode_args() + [str(blk)])
+        parts.append(blk)
+    lst = tmp / "sv_concat.txt"
+    lst.write_text("".join(f"file '{escape_concat_path(p)}'\n" for p in parts), encoding="utf-8")
+    track = tmp / "sv_clientes.mp4"
+    run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(track)])
+
+    enable = "+".join(f"between(t,{pl['fs'] / SV_FPS:.4f},{(pl['fe'] - 0.5) / SV_FPS:.4f})" for pl in placed)
+    graph = (f"[0:v]setpts=PTS-STARTPTS,split=2[main][p];"
+             f"[p]scale=448:252,pad=456:260:4:4:color=white[pip];"
+             f"[1:v]setpts=PTS-STARTPTS[cl];"
+             f"[main][cl]overlay=0:0:eof_action=pass:enable='{enable}'[m2];"
+             f"[m2][pip]overlay=W-w-32:H-h-32:eof_action=pass:enable='{enable}'[v]")
+    script = tmp / "sv_filter.txt"
+    script.write_text(graph, encoding="utf-8")
+    out = tmp / "video_qui_parle.mp4"
+    run_ffmpeg(["ffmpeg", "-y", "-threads", FFMPEG_THREADS, "-i", str(coach_video), "-i", str(track),
+                "-filter_complex_script", str(script), "-map", "[v]"] + _sv_encode_args() + [str(out)])
+    secs = round(sum(pl["fe"] - pl["fs"] for pl in placed) / SV_FPS)
+    print(f"[LIVE][VUE QUI PARLE] {len(placed)} plan(s) sur des clientes, {secs} s au total", flush=True)
+    return out, {"enabled": True, "shots": len(placed), "seconds": secs,
+                 "participants": len({pl['pid'] for pl in placed})}
+
 
 def _live_replay_impl(payload: LiveReplayPayload) -> dict:
     s3 = get_s3()
@@ -1657,7 +1863,7 @@ def _live_replay_impl(payload: LiveReplayPayload) -> dict:
     if not coach_ids:
         raise RuntimeError("aucun participant_id coach fourni")
 
-    tracks = []
+    tracks, client_videos = [], []
     for key in dict.fromkeys(payload.keys):            # dédoublonné, ordre conservé
         meta = extract_key_metadata(key)
         if not meta["participantId"] or meta["segmentStartMs"] is None:
@@ -1665,7 +1871,10 @@ def _live_replay_impl(payload: LiveReplayPayload) -> dict:
             continue
         is_coach = meta["participantId"].lower() in coach_ids
         if meta["mediaKind"] == "video" and not is_coach:
-            continue                                     # vidéos des clientes : gérées par n8n (dossiers perso)
+            # vidéos des clientes : rangées par n8n dans leurs dossiers ; ici seulement pour la vue « qui parle »
+            client_videos.append({"key": key, "participantId": meta["participantId"].lower(),
+                                  "startMs": meta["segmentStartMs"]})
+            continue
         if meta["mediaKind"] == "audio" and not is_coach and not payload.includeParticipantsAudio:
             continue
         tracks.append({"key": key, "kind": meta["mediaKind"], "coach": is_coach,
@@ -1756,6 +1965,20 @@ def _live_replay_impl(payload: LiveReplayPayload) -> dict:
             lst.write_text("".join(f"file '{escape_concat_path(p)}'\n" for p in pieces), encoding="utf-8")
             run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(video_out)])
 
+        # --- 2 bis. vue « qui parle » (option) : en cas de souci, on garde la vidéo du coach seule ---
+        speaker_info = {"enabled": bool(payload.speakerView), "shots": 0}
+        if payload.speakerView and client_videos:
+            try:
+                sv_out, speaker_info = _speaker_view(tmp, s3, payload.bucket, audios, client_videos,
+                                                     video_out, t0, t1, payload.minSpeechSeconds)
+                if sv_out is not None:
+                    video_out = sv_out
+            except Exception as e:
+                import traceback
+                print(f"[LIVE][VUE QUI PARLE] échec, replay normal (coach seul) : {e}\n"
+                      f"{traceback.format_exc()[-2000:]}", flush=True)
+                speaker_info = {"enabled": True, "shots": 0, "error": str(e)[:300]}
+
         # --- 3. audio : chaque morceau posé à son heure réelle, puis mixage ---
         cmd, chains, labels = ["ffmpeg", "-y"], [], []
         for a in audios:
@@ -1805,14 +2028,16 @@ def _live_replay_impl(payload: LiveReplayPayload) -> dict:
     # --- 5. nettoyage S3 : seulement une fois le replay vérifié sur Drive ---
     deleted = 0
     if payload.deleteAfter:
-        for key in used_keys + tiny_keys:
+        # vidéos clientes : seulement celles que n8n a confirmées sur Drive (deleteKeys)
+        for key in dict.fromkeys(used_keys + tiny_keys + list(payload.deleteKeys or [])):
             try:
                 s3.delete_object(Bucket=payload.bucket, Key=key)
                 deleted += 1
             except Exception as e:
                 print(f"[LIVE] suppression S3 impossible {key} : {e}", flush=True)
     return {"status": "delivered", "drive": drive, "durationSeconds": round(total),
-            "coachVideoPieces": len(coach_videos), "audioPiecesMixed": len(labels), "deletedFromS3": deleted}
+            "coachVideoPieces": len(coach_videos), "audioPiecesMixed": len(labels), "deletedFromS3": deleted,
+            "speakerView": speaker_info}
 
 
 def _live_replay_job(payload: LiveReplayPayload, job_key: str):
