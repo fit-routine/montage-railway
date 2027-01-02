@@ -1642,6 +1642,7 @@ class LiveReplayPayload(BaseModel):
     speakerView: bool = True                 # 22/12/2026 : montrer la cliente qui parle (plein écran, coach en vignette)
     minSpeechSeconds: float = 3.0            # durée minimale d'une prise de parole pour basculer l'image
     deleteKeys: List[str] = []               # vidéos clientes DÉJÀ copiées sur Drive par n8n : supprimées de S3 après le replay
+    debugPlan: bool = False                  # dépose un <finalName>.plan.json (qui est à l'écran et quand) à côté du replay
 
 
 def ffprobe_start_seconds(path: str) -> float:
@@ -1720,6 +1721,12 @@ def _sv_encode_args():
             "-r", str(SV_FPS), "-video_track_timescale", "15360"]
 
 
+def _sv_mmss(ms):
+    total = max(0, int(round(ms)))
+    s = total // 1000
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
 def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
                   coach_video: Path, t0: int, t1: int, min_s: float):
     """Renvoie (chemin vidéo avec vue « qui parle » ou None, infos)."""
@@ -1739,18 +1746,28 @@ def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
     if not shots:
         return None, {"enabled": True, "shots": 0, "reason": "aucune prise de parole détectée"}
 
-    # 2. une seule personne à l'écran à la fois, pas de plans trop courts
+    # 2. une seule personne à l'écran à la fois. À un passage de parole, la NOUVELLE intervenante
+    #    prend l'écran dès son attaque : on COUPE la précédente à cet instant (en lui laissant au moins
+    #    SV_MIN_SHOT pour éviter le clignotement). Ancien bug : la 1re arrivée gardait la fenêtre jusqu'à
+    #    SA propre fin, donc on voyait encore l'intervenante précédente quand la suivante parlait déjà.
     shots.sort(key=lambda x: x["s"])
+    min_ms = int(SV_MIN_SHOT * 1000)
     clean = []
     for sh in shots:
-        sh = {**sh, "s": max(sh["s"], t0), "e": min(sh["e"], t1)}
-        if clean and sh["pid"] == clean[-1]["pid"] and sh["s"] - clean[-1]["e"] < 2000:
-            clean[-1]["e"] = max(clean[-1]["e"], sh["e"])
+        s = max(sh["s"], t0)
+        e = min(sh["e"], t1)
+        if e - s <= 0:
             continue
-        if clean and sh["s"] < clean[-1]["e"]:
-            sh["s"] = clean[-1]["e"]
-        if sh["e"] - sh["s"] >= SV_MIN_SHOT * 1000:
-            clean.append(sh)
+        if clean and sh["pid"] == clean[-1]["pid"] and s - clean[-1]["e"] < 2000:
+            clean[-1]["e"] = max(clean[-1]["e"], e)          # même intervenante : on prolonge
+            continue
+        if clean and s < clean[-1]["e"]:                     # chevauchement avec une AUTRE intervenante
+            prev = clean[-1]
+            onset = max(s, prev["s"] + min_ms)               # la précédente garde au moins SV_MIN_SHOT
+            prev["e"] = min(prev["e"], onset)
+            s = onset                                        # la nouvelle démarre à la prise de relais
+        if e - s >= min_ms:
+            clean.append({**sh, "s": s, "e": e})
     if not clean:
         return None, {"enabled": True, "shots": 0, "reason": "prises de parole trop courtes"}
 
@@ -1866,8 +1883,12 @@ def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
                 "-filter_complex_script", str(script), "-map", "[v]"] + _sv_encode_args() + [str(out)])
     secs = round(sum(b - a for a, b in windows) / SV_FPS)
     print(f"[LIVE][VUE QUI PARLE] {len(windows)} plan(s) sur des clientes, {secs} s au total", flush=True)
+    plan = [{"pid": pl["pid"],
+             "start": _sv_mmss(pl["fs"] * 1000.0 / SV_FPS),
+             "end": _sv_mmss(pl["fe"] * 1000.0 / SV_FPS)} for pl in placed]
     return out, {"enabled": True, "shots": len(windows), "seconds": secs,
-                 "participants": len({pl['pid'] for pl in placed})}
+                 "participants": len({pl['pid'] for pl in placed}),
+                 "plan": plan, "statsByPid": stats_by_pid}
 
 
 def _live_replay_impl(payload: LiveReplayPayload) -> dict:
@@ -2037,6 +2058,19 @@ def _live_replay_impl(payload: LiveReplayPayload) -> dict:
             s3.upload_file(str(final_output), S3_BUCKET_ENV, backup_key)
             raise RuntimeError(f"dépôt Drive impossible ({e}) : replay copié dans s3://{S3_BUCKET_ENV}/{backup_key}, "
                                f"pistes brutes CONSERVÉES sur S3")
+
+        # contrôle (option) : qui est à l'écran et quand, déposé à côté du replay pour vérification
+        if payload.debugPlan and isinstance(speaker_info, dict) and speaker_info.get("plan") is not None:
+            import json as _json
+            plan_path = tmp / "plan.json"
+            plan_path.write_text(_json.dumps({"t0": t0, "t1": t1, "durationSeconds": round(total),
+                                              "plan": speaker_info.get("plan"),
+                                              "statsByPid": speaker_info.get("statsByPid")},
+                                             ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                upload_to_drive(plan_path, payload.driveFolderId, final_name + ".plan.json")
+            except Exception as e:
+                print(f"[LIVE][PLAN] dépôt plan impossible : {e}", flush=True)
 
     # --- 5. nettoyage S3 : seulement une fois le replay vérifié sur Drive ---
     deleted = 0
