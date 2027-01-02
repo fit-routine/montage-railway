@@ -1643,6 +1643,8 @@ class LiveReplayPayload(BaseModel):
     minSpeechSeconds: float = 3.0            # durée minimale d'une prise de parole pour basculer l'image
     deleteKeys: List[str] = []               # vidéos clientes DÉJÀ copiées sur Drive par n8n : supprimées de S3 après le replay
     debugPlan: bool = False                  # dépose un <finalName>.plan.json (qui est à l'écran et quand) à côté du replay
+    debugThumbsOnly: bool = False            # DEBUG : ne rend pas le replay, dépose juste 1 vignette par plan (vérif caméra)
+    debugLabels: dict = {}                    # DEBUG : pid -> prénom, pour nommer les vignettes
 
 
 def ffprobe_start_seconds(path: str) -> float:
@@ -1728,7 +1730,7 @@ def _sv_mmss(ms):
 
 
 def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
-                  coach_video: Path, t0: int, t1: int, min_s: float):
+                  coach_video: Path, t0: int, t1: int, min_s: float, debug_thumbs: bool = False):
     """Renvoie (chemin vidéo avec vue « qui parle » ou None, infos)."""
     # 1. prises de parole des participantes (heure absolue ms)
     shots = []
@@ -1831,6 +1833,24 @@ def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
                 pass
     if not placed:
         return None, {"enabled": True, "shots": 0, "reason": "pas de caméra pendant les prises de parole"}
+
+    # DEBUG : une vignette (1 image) par plan extrait, pour vérifier visuellement quelle caméra
+    # sort pour chaque pid, sans payer le rendu complet.
+    if debug_thumbs:
+        thumbs = []
+        for i, pl in enumerate(placed, start=1):
+            jpg = tmp / f"thumb_{i:03d}.jpg"
+            try:
+                run_ffmpeg(["ffmpeg", "-y", "-i", str(pl["clip"]), "-frames:v", "1", "-q:v", "3", str(jpg)])
+            except Exception as e:
+                print(f"[LIVE][THUMB] plan {i} : {e}", flush=True)
+                continue
+            thumbs.append({"i": i, "pid": pl["pid"], "file": str(jpg),
+                           "start": _sv_mmss(pl["fs"] * 1000.0 / SV_FPS),
+                           "end": _sv_mmss(pl["fe"] * 1000.0 / SV_FPS)})
+        plan = [{"pid": pl["pid"], "start": _sv_mmss(pl["fs"] * 1000.0 / SV_FPS),
+                 "end": _sv_mmss(pl["fe"] * 1000.0 / SV_FPS)} for pl in placed]
+        return None, {"enabled": True, "debugThumbs": thumbs, "plan": plan, "statsByPid": stats_by_pid}
 
     # 5. piste « clientes » : chaque plan posé à sa position RÉELLE (images mesurées) -> zéro dérive.
     # Avant (bug) : le curseur avançait de la durée THÉORIQUE du plan (pl["fe"]), mais le clip réel
@@ -1968,6 +1988,22 @@ def _live_replay_impl(payload: LiveReplayPayload) -> dict:
         t0 = coach_videos[0]["startMs"]
         t1 = max(t["endMs"] for t in coach_videos)
         total = (t1 - t0) / 1000.0
+
+        # --- DEBUG vignettes : on saute le rendu complet, on dépose 1 image par plan pour vérifier la caméra ---
+        if payload.debugThumbsOnly:
+            _, info = _speaker_view(tmp, s3, payload.bucket, audios, client_videos,
+                                    None, t0, t1, payload.minSpeechSeconds, debug_thumbs=True)
+            labels = payload.debugLabels or {}
+            uploaded = []
+            for th in info.get("debugThumbs", []):
+                lbl = labels.get(th["pid"], th["pid"][:8])
+                name = safe_filename(f"VIGNETTE {th['i']:02d} {th['start'].replace(':', 'h')} {lbl}.jpg")
+                try:
+                    upload_to_drive(Path(th["file"]), payload.driveFolderId, name)
+                    uploaded.append(name)
+                except Exception as e:
+                    print(f"[LIVE][THUMB] dépôt {name} impossible : {e}", flush=True)
+            return {"status": "thumbs", "count": len(uploaded), "uploaded": uploaded, "plan": info.get("plan")}
 
         # --- 2. vidéo : morceaux du coach remis bout à bout, trou = écran noir ---
         pieces, cursor = [], t0
