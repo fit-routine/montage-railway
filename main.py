@@ -1815,21 +1815,34 @@ def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
     if not placed:
         return None, {"enabled": True, "shots": 0, "reason": "pas de caméra pendant les prises de parole"}
 
-    # 5. piste « clientes » de la durée du replay (noir entre les plans), puis superposition sur le coach
-    parts, cursor = [], 0
+    # 5. piste « clientes » : chaque plan posé à sa position RÉELLE (images mesurées) -> zéro dérive.
+    # Avant (bug) : le curseur avançait de la durée THÉORIQUE du plan (pl["fe"]), mais le clip réel
+    # pouvait faire quelques images de moins/plus (reconnexion, caméra courte, arrondi d'encodage).
+    # Le collage -c copy accumulait alors l'écart -> l'incrustation glissait sur la mauvaise personne.
+    # Désormais on mesure les images réellement écrites (cursor) et on bâtit l'enable sur ces positions.
+    parts, cursor, windows = [], 0, []
     for m, pl in enumerate(placed, start=1):
-        if pl["fs"] > cursor:
+        start = pl["fs"] if pl["fs"] > cursor else cursor
+        if start > cursor:
             blk = tmp / f"sv_black_{m:03d}.mp4"
             run_ffmpeg(["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=black:s=1920x1080:r={SV_FPS}",
-                        "-frames:v", str(pl["fs"] - cursor)] + _sv_encode_args() + [str(blk)])
+                        "-frames:v", str(start - cursor)] + _sv_encode_args() + [str(blk)])
             parts.append(blk)
-        if pl["fe"] - pl["fs"] < int(round(ffprobe_duration_seconds(str(pl["clip"])) * SV_FPS)):
+            cursor = start
+        have = int(round(ffprobe_duration_seconds(str(pl["clip"])) * SV_FPS))
+        n = min(pl["fe"] - start, have)
+        if n < int(round(SV_MIN_SHOT * SV_FPS)):
+            continue
+        if n != have:
             cut = tmp / f"shot_cut_{m:03d}.mp4"
-            run_ffmpeg(["ffmpeg", "-y", "-i", str(pl["clip"]), "-frames:v", str(pl["fe"] - pl["fs"])]
+            run_ffmpeg(["ffmpeg", "-y", "-i", str(pl["clip"]), "-frames:v", str(n)]
                        + _sv_encode_args() + [str(cut)])
             pl["clip"] = cut
         parts.append(pl["clip"])
-        cursor = pl["fe"]
+        windows.append((cursor, cursor + n))
+        cursor += n
+    if not windows:
+        return None, {"enabled": True, "shots": 0, "reason": "plans trop courts apres recalage"}
     if total_frames > cursor:
         blk = tmp / "sv_black_end.mp4"
         run_ffmpeg(["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=black:s=1920x1080:r={SV_FPS}",
@@ -1840,7 +1853,7 @@ def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
     track = tmp / "sv_clientes.mp4"
     run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(track)])
 
-    enable = "+".join(f"between(t,{pl['fs'] / SV_FPS:.4f},{(pl['fe'] - 0.5) / SV_FPS:.4f})" for pl in placed)
+    enable = "+".join(f"between(t,{a / SV_FPS:.4f},{(b - 0.5) / SV_FPS:.4f})" for a, b in windows)
     graph = (f"[0:v]setpts=PTS-STARTPTS,split=2[main][p];"
              f"[p]scale=448:252,pad=456:260:4:4:color=white[pip];"
              f"[1:v]setpts=PTS-STARTPTS[cl];"
@@ -1851,9 +1864,9 @@ def _speaker_view(tmp: Path, s3, bucket: str, audios: list, client_videos: list,
     out = tmp / "video_qui_parle.mp4"
     run_ffmpeg(["ffmpeg", "-y", "-threads", FFMPEG_THREADS, "-i", str(coach_video), "-i", str(track),
                 "-filter_complex_script", str(script), "-map", "[v]"] + _sv_encode_args() + [str(out)])
-    secs = round(sum(pl["fe"] - pl["fs"] for pl in placed) / SV_FPS)
-    print(f"[LIVE][VUE QUI PARLE] {len(placed)} plan(s) sur des clientes, {secs} s au total", flush=True)
-    return out, {"enabled": True, "shots": len(placed), "seconds": secs,
+    secs = round(sum(b - a for a, b in windows) / SV_FPS)
+    print(f"[LIVE][VUE QUI PARLE] {len(windows)} plan(s) sur des clientes, {secs} s au total", flush=True)
+    return out, {"enabled": True, "shots": len(windows), "seconds": secs,
                  "participants": len({pl['pid'] for pl in placed})}
 
 
